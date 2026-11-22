@@ -7,7 +7,11 @@ Wants=network-online.target
 ExecStart=/usr/local/bin/kutup-ai-gateway /etc/kutup-ai-gateway/config.toml
 Environment=RUST_LOG=kutup_ai_gateway=info,tower_http=warn
 
-# EnvironmentFile=/etc/kutup-ai-gateway/env   (upstream API keys, if any)
+# Upstream API keys named by api_key_env in the config, as NAME=value lines (mode 600):
+# EnvironmentFile=/etc/kutup-ai-gateway/env
+# The [oidc] client secret, readable by the service only; in the config use
+# client_secret_file = "/run/credentials/kutup-ai-gateway.service/oidc-client-secret"
+# LoadCredential=oidc-client-secret:/etc/kutup-ai-gateway/oidc-client-secret
 Restart=on-failure
 RestartSec=5
 
