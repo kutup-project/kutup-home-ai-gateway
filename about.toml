@@ -1,0 +1,23 @@
+# cargo-about configuration for THIRD-PARTY-LICENSES (see scripts/third-party-licenses.sh).
+# Only what ends up in the released binary: the Linux targets, no dev- or build-dependencies.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+]
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+# The licences the dependency graph may contain. A new one makes the generation fail,
+# so it is looked at before it ships.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+# This crate itself (publish = false) is not third-party software.
+private = { ignore = true }

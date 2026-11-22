@@ -1,0 +1,1 @@
+web/public/THIRD-PARTY-LICENSES.txt
