@@ -10,7 +10,6 @@ static_dir = "/usr/local/share/kutup-ai-gateway/web"   # built admin UI; default
 allowed_origins = ["https://llm.example.com"]    # required: the admin UI's origin(s); the first is the public URL
 cookie_secure = true                             # false only for plain http during development
 session_days = 30                                # an admin session ends after this long without use
-oidc_session_hours = 24                          # a session started with [oidc] sign-in ends after this, used or not
 # trusted_proxies = ["127.0.0.1", "10.0.0.0/24"]   # reverse proxies whose X-Forwarded-For is believed; default: none
 
 log_retention_days = 90                          # request log rows are deleted after this (daily totals stay)
@@ -25,8 +24,9 @@ body_read_timeout_secs = 60                      # a request body may not stall 
 max_connections = 512                            # connections served at once
 
 # Sign-in through an OpenID Connect provider (kutup-home-accounts, or any provider that
-# signs ID tokens with ES256). Redirect URI to register there:
-#   <first allowed origin>/auth/kutup/callback
+# signs ID tokens with ES256). Register there for this client:
+#   redirect URI:              <first allowed origin>/auth/kutup/callback
+#   post-logout redirect URI:  <first allowed origin>/
 # [oidc]
 # issuer = "https://accounts.example.com"
 # client_id = "ai-gateway"
@@ -34,8 +34,9 @@ max_connections = 512                            # connections served at once
 # label = "Kutup Home"                           # text on the sign-in button
 # password_login = true                          # false: only the provider's sign-in
 # auto_create = true                             # create a local admin-UI user on first sign-in
-# admin_group = "admins"                         # members are admins here (checked at every sign-in)
+# admin_group = "admins"                         # members are admins here (checked at every sign-in); "" = leave admin rights alone
 # allowed_groups = []                            # only members may sign in; empty = everyone
+# session_hours = 24                             # a session started with this sign-in ends after this, used or not
 
 # Endpoints can also be added in the admin UI (Models); these stay read-only there.
 

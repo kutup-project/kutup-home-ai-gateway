@@ -22,7 +22,9 @@ audited; the configuration and the admin API may still change between versions.
 > (`/usr/local/bin/kutup-ai-gateway`, `/etc/kutup-ai-gateway/`, `/var/lib/kutup-ai-gateway/`,
 > `KUTUP_AI_GATEWAY_CONFIG`). That is intended: existing installations keep working.
 
-- **Gateway** (`src/`): Rust — axum, tokio, sqlx (SQLite), reqwest.
+- **Gateway** (`src/`): Rust — axum, tokio, sqlx (SQLite), reqwest. The OpenID Connect
+  client is the crate [kutup-home-oidc-client](https://github.com/kutupbt/kutup-home-oidc-client),
+  shared with the other Kutup Home apps.
 - **Admin UI** (`web/`): React, TypeScript, Vite; English and Turkish.
 
 ## What it does
@@ -198,8 +200,8 @@ prepared as comments in the unit file.
 kutup-ai-gateway [CONFIG]                               run the gateway
 kutup-ai-gateway create-admin USERNAME [CONFIG]         create an admin (asks for a passphrase)
 kutup-ai-gateway reset-password USERNAME [CONFIG]       set a new passphrase; signs the user out everywhere
-kutup-ai-gateway link-oidc USERNAME SUBJECT [CONFIG]    link a local user to an account of the sign-in provider
-kutup-ai-gateway unlink-oidc USERNAME [CONFIG]          remove that link; signs the user out everywhere
+kutup-ai-gateway link-oidc USERNAME SUBJECT [CONFIG]    link a local user to an account of the sign-in provider (by its subject)
+kutup-ai-gateway unlink-oidc USERNAME [CONFIG]          remove that link; ends the user's sessions that began with it
 kutup-ai-gateway --help | --version
 ```
 
@@ -231,7 +233,6 @@ every key with its default.
 | `allowed_origins` | **required** | Origins of the admin UI, e.g. `["https://llm.example.com"]` (scheme, host, optional port; no trailing slash). State-changing admin requests must carry one of them as `Origin`. The first one is the public URL used for the OIDC redirect. |
 | `cookie_secure` | `true` | Mark cookies `Secure`. Set `false` only for plain-HTTP development. |
 | `session_days` | `30` | An admin session ends after this many days without use. |
-| `oidc_session_hours` | `24` | A session that began with `[oidc]` sign-in ends this many hours after sign-in, used or not, so that changes at the provider (group membership, removal) take effect. |
 | `trusted_proxies` | `[]` | Addresses or CIDR networks of reverse proxies. Only when a connection comes from one of them is `X-Forwarded-For` used to find the client's address (the right-most entry that is not a trusted proxy). Used to count failed sign-ins per client. |
 | `log_retention_days` | `90` | Request log rows older than this are deleted (hourly). Daily totals stay. |
 | `body_retention_days` | `30` | Stored prompts and responses (keys with "store full prompts and responses") older than this are deleted; the log rows stay. |
@@ -266,9 +267,10 @@ One block per inference server. Upstreams can also be added in the admin UI inst
 Sign-in to the admin UI through an OpenID Connect provider: kutup-home-accounts, or any
 provider that signs ID tokens with ES256 and supports the authorization code flow with PKCE
 and client authentication with `client_secret_basic`.
-Register the redirect URI `<first allowed origin>/auth/kutup/callback` there. The gateway
-asks for the scopes `openid profile email groups` and reads the claims `sub`,
-`preferred_username` and `groups`.
+Register two addresses for the client there: the redirect URI
+`<first allowed origin>/auth/kutup/callback` and the post-logout redirect URI
+`<first allowed origin>/` (with the trailing slash). The gateway asks for the scopes
+`openid profile email groups` and reads the claims `sub`, `preferred_username` and `groups`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -278,8 +280,9 @@ asks for the scopes `openid profile email groups` and reads the claims `sub`,
 | `label` | `"Kutup Home"` | Name of the provider on the sign-in button. |
 | `password_login` | `true` | Keep the username + passphrase form. With `false` only the provider's sign-in works. |
 | `auto_create` | `true` | Create a local user on an account's first sign-in. With `false` only accounts that are already linked to a local user can sign in. |
-| `admin_group` | `"admins"` | Members of this group are admins of the gateway; this is set again from the account's groups at every sign-in. `""` switches that off (new users are then created without admin rights). |
+| `admin_group` | `"admins"` | Members of this group are admins of the gateway; this is set again from the account's groups at every sign-in. `""` leaves admin rights as they are here (new users are then created without them). |
 | `allowed_groups` | `[]` | Only members of one of these groups may sign in. Empty: everyone the provider lets through. |
+| `session_hours` | `24` | A session that began with this sign-in ends this many hours after sign-in, used or not, so that changes at the provider (group membership, removal) take effect. |
 
 **Accounts and local users.** A provider account is tied to a local user by its stable
 subject (`sub`), never by its name:
@@ -289,12 +292,22 @@ subject (`sub`), never by its name:
 - First sign-in of an account whose name **is already a local user**: the sign-in is
   refused with an explanation. Nothing is linked automatically, so nobody gets an existing
   admin's rights by having the same name at the provider.
-- To link an existing local user: sign in as that user with the passphrase and choose
-  *Settings → Link … account*, or let an admin run `kutup-ai-gateway link-oidc USERNAME
-  SUBJECT` (the subject of a refused sign-in is in the gateway's log).
+- To link an existing local user, either the user does it: sign in with the passphrase and
+  choose *Settings → Link … account*, then sign in at the provider. Or an admin does it, by
+  the account's subject: *Admins → Link Kutup account* in the admin UI, or
+  `kutup-ai-gateway link-oidc USERNAME SUBJECT` on the server. The subject of a refused
+  sign-in is in the gateway's log.
+- Removing a link (*Admins → Remove Kutup link*, or `unlink-oidc`) also ends that user's
+  sessions that began with provider sign-in.
 - With `admin_group` set, a linked user's admin right follows the account's groups from the
   next provider sign-in on. Make sure the account is in the group before you link the only
   admin and switch `password_login` off.
+
+**Signing out.** Signing out of a session that began with provider sign-in also ends the
+session at the provider: the browser is sent to the provider's end-session endpoint with the
+ID token of the sign-in (`id_token_hint`) and comes back to `<first allowed origin>/`. If
+that address is not registered as a post-logout redirect URI, the browser stays on the
+provider's page; the gateway's session is ended either way. Passphrase sessions end here only.
 
 Failed passphrase sign-ins are limited to 10 per 15 minutes per client address, and 50 per
 15 minutes per username across all clients.
@@ -313,9 +326,15 @@ Failed passphrase sign-ins are limited to 10 per 15 minutes per client address, 
 - **Upgrading from the first public commit**: (1) a provider account is no longer linked
   to a local user of the same name at sign-in; link such users once (see `[oidc]` above).
   Users that were already linked keep working. (2) Sessions that began with provider
-  sign-in now end after `oidc_session_hours`. (3) Key limits also count requests in flight
+  sign-in now end after `session_hours` in `[oidc]`. (3) Key limits also count requests in flight
   and requests abandoned by the client, so a key that runs close to a limit is refused
   earlier than before. (4) Connections idle for `header_read_timeout_secs` are closed.
+- **Upgrading to the shared sign-in client**: (1) the top-level setting
+  `oidc_session_hours` moved into `[oidc]` as `session_hours`; a configuration that still
+  has the old key is refused at start with a message that says so. (2) Register the
+  post-logout redirect URI `<first allowed origin>/` at the provider. (3) Linking from
+  Settings is started by the page itself; the address `/auth/kutup/login?link=1` no longer
+  links. (4) `unlink-oidc` ends only the sessions that began with provider sign-in.
 
 ## Development
 
