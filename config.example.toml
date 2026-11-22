@@ -37,6 +37,7 @@ max_connections = 512                            # connections served at once
 # admin_group = "admins"                         # members are admins here (checked at every sign-in); "" = leave admin rights alone
 # allowed_groups = []                            # only members may sign in; empty = everyone
 # session_hours = 24                             # a session started with this sign-in ends after this, used or not
+# ca_file = "/etc/kutup-ai-gateway/provider-ca.pem"   # default: none. PEM certificate of the provider's CA, if it is a private one
 
 # Endpoints can also be added in the admin UI (Models); these stay read-only there.
 

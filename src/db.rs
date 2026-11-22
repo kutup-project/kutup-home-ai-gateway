@@ -1628,6 +1628,7 @@ mod tests {
             admin_group: admin_group.into(),
             allowed_groups: vec![],
             session_hours: 24,
+            ca_file: None,
         }
     }
 

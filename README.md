@@ -283,6 +283,7 @@ Register two addresses for the client there: the redirect URI
 | `admin_group` | `"admins"` | Members of this group are admins of the gateway; this is set again from the account's groups at every sign-in. `""` leaves admin rights as they are here (new users are then created without them). |
 | `allowed_groups` | `[]` | Only members of one of these groups may sign in. Empty: everyone the provider lets through. |
 | `session_hours` | `24` | A session that began with this sign-in ends this many hours after sign-in, used or not, so that changes at the provider (group membership, removal) take effect. |
+| `ca_file` | none | PEM file with the certificate of the CA that issued the provider's certificate, when that is a private CA (for example a reverse proxy's internal CA). The gateway checks the provider's certificate against the public CAs built into the program and does not read the system's certificate store; without this key a provider behind a private CA cannot be reached, and the log names the certificate as the reason. |
 
 **Accounts and local users.** A provider account is tied to a local user by its stable
 subject (`sub`), never by its name:
