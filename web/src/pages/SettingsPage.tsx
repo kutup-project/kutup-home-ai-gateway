@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
 import { useTranslation } from 'react-i18next'
 import { useSession } from '../App'
@@ -22,6 +22,21 @@ export function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
   const [busy, setBusy] = useState(false)
 
   const mismatch = again.length > 0 && next !== again
+
+  // "Sign in with …" is configured: its label, to offer linking the account to this user
+  const [provider, setProvider] = useState<string | null>(null)
+  useEffect(() => {
+    fetch('/api/auth-options')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((o: { kutup: string | null } | null) => setProvider(o?.kutup ?? null))
+      .catch(() => undefined)
+  }, [])
+  const params = new URLSearchParams(window.location.search)
+  const linkError = params.get('link_error')
+  const linkDone = params.get('linked') === '1'
+  const startLink = () => {
+    window.location.href = '/auth/kutup/login?link=1'
+  }
 
   const changePassword = async (e: FormEvent) => {
     e.preventDefault()
@@ -110,6 +125,32 @@ export function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
             {t('shell.signOut')}
           </Button>
         </Section>
+
+        <Section title={t('settings.about')} description={t('settings.version', { version: me.version })}>
+          <a className="text-sm underline underline-offset-4" href="/THIRD-PARTY-LICENSES.txt" target="_blank" rel="noreferrer">
+            {t('settings.licenses')}
+          </a>
+        </Section>
+
+        {/* last on the page: it appears once the sign-in options are known, and nothing below it moves */}
+        {provider ? (
+          <Section
+            title={t('settings.link', { name: provider })}
+            description={
+              me.user.oidc_linked ? t('settings.linked', { name: provider }) : t('settings.linkDescription', { name: provider })
+            }
+          >
+            {linkDone ? <Alert variant="info">{t('settings.linkDone')}</Alert> : null}
+            {linkError ? (
+              <Alert variant="error">{t(`settings.linkError_${linkError}`, { defaultValue: t('settings.linkError_failed') })}</Alert>
+            ) : null}
+            {me.user.oidc_linked ? null : (
+              <Button variant="outline" onClick={startLink}>
+                {t('settings.linkAction', { name: provider })}
+              </Button>
+            )}
+          </Section>
+        ) : null}
       </PageBody>
     </div>
   )

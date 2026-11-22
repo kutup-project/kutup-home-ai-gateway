@@ -2,6 +2,8 @@ export interface SessionUser {
   id: number
   username: string
   is_admin: boolean
+  /** Linked to an account of the sign-in provider. */
+  oidc_linked: boolean
 }
 
 export interface Me {
@@ -67,6 +69,8 @@ export interface LogRow {
   error: string | null
   prompt_tokens: number | null
   completion_tokens: number | null
+  /** The token counts are the gateway's estimate (no usage from the upstream). */
+  usage_estimated: boolean
   has_body: boolean
 }
 

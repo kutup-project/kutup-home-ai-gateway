@@ -131,7 +131,11 @@ export function LogsPage() {
                         </span>
                       ) : null}
                     </TableCell>
-                    <TableCell className="whitespace-nowrap text-right font-mono text-xs">
+                    <TableCell
+                      className="whitespace-nowrap text-right font-mono text-xs"
+                      title={r.usage_estimated ? t('logs.estimated') : undefined}
+                    >
+                      {r.usage_estimated ? '≈ ' : ''}
                       {fmtCount(r.prompt_tokens)} → {fmtCount(r.completion_tokens)}
                     </TableCell>
                     <TableCell className="text-right font-mono text-xs">{fmtMs(r.latency_ms)}</TableCell>

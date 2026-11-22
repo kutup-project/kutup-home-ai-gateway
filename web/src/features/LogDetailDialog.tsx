@@ -73,7 +73,8 @@ export function LogDetailDialog({ id, onClose }: { id: number | null; onClose: (
               <span className="font-mono text-xs">
                 {data.log.upstream}/{data.log.model}
               </span>
-              <span className="font-mono text-xs">
+              <span className="font-mono text-xs" title={data.log.usage_estimated ? t('logs.estimated') : undefined}>
+                {data.log.usage_estimated ? '≈ ' : ''}
                 {fmtCount(data.log.prompt_tokens)} → {fmtCount(data.log.completion_tokens)} tok · {fmtMs(data.log.latency_ms)}
                 {data.log.queued_ms > 0 ? ` · ${t('logs.queued')} ${fmtMs(data.log.queued_ms)}` : ''}
               </span>
