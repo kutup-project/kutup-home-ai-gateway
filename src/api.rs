@@ -14,6 +14,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::auth::{self, AdminUser, CurrentUser, LoginLimiter};
+use crate::client_ip::ClientIp;
 use crate::config::{Config, Upstream};
 use crate::crypto::Secret;
 use crate::db::{self, KeyLimits, KeyUpdate};
@@ -40,6 +41,11 @@ pub struct AppState {
 impl AppState {
     pub fn session_secs(&self) -> i64 {
         i64::from(self.cfg.session_days) * 86_400
+    }
+
+    /// Longest life of a session that began with Kutup sign-in.
+    pub fn oidc_session_secs(&self) -> i64 {
+        i64::from(self.cfg.oidc_session_hours) * 3_600
     }
 }
 
@@ -143,20 +149,60 @@ async fn auth_options(State(st): State<AppState>) -> Json<Value> {
 }
 
 #[derive(Deserialize)]
-struct NextQuery {
+struct KutupLoginQuery {
     next: Option<String>,
+    /// "1": link the account to the user who is signed in, instead of signing in.
+    link: Option<String>,
+}
+
+fn redirect_with_cookie(to: &str, cookie: &str) -> Response {
+    let mut r = axum::response::Redirect::to(to).into_response();
+    if let Ok(v) = HeaderValue::from_str(cookie) {
+        r.headers_mut().append(header::SET_COOKIE, v);
+    }
+    r
 }
 
 /// "Sign in with Kutup": off to the account app.
-async fn kutup_login(State(st): State<AppState>, Query(q): Query<NextQuery>) -> Response {
-    let Some(o) = &st.oidc else { return ApiError::NotFound.into_response() };
-    match o.start(&crate::oidc_client::safe_next(q.next.as_deref())).await {
-        Ok(url) => axum::response::Redirect::to(&url).into_response(),
+///
+/// With `link=1` the user who is signed in here asks to link the account they sign in to at
+/// the provider to their local user. This is the only way an existing local user gets linked
+/// from the web; a sign-in never links by name. The session cookie is SameSite=Strict, so
+/// another site cannot start this for a signed-in user.
+async fn kutup_login(
+    State(st): State<AppState>,
+    ip: ClientIp,
+    headers: HeaderMap,
+    Query(q): Query<KutupLoginQuery>,
+) -> ApiResult<Response> {
+    let Some(o) = &st.oidc else {
+        return Err(ApiError::NotFound);
+    };
+    let (next, link) = if q.link.as_deref() == Some("1") {
+        let user = match auth::read_cookie(&headers) {
+            Some(t) => db::session_user(&st.pool, &auth::hash_token(&t), now()).await?,
+            None => None,
+        };
+        let Some(user) = user else {
+            return Ok(axum::response::Redirect::to("/").into_response());
+        };
+        ("/settings", Some(user.id))
+    } else {
+        (
+            crate::oidc_client::safe_next(q.next.as_deref().unwrap_or("/")),
+            None,
+        )
+    };
+    Ok(match o.start(next, &ip.key(), link).await {
+        Ok((url, state)) => redirect_with_cookie(
+            &url,
+            &crate::oidc_client::state_cookie(&state, st.cfg.cookie_secure),
+        ),
         Err(e) => {
             tracing::warn!("Kutup sign-in unavailable: {e:#}");
             axum::response::Redirect::to("/?login_error=unavailable").into_response()
         }
-    }
+    })
 }
 
 #[derive(Deserialize)]
@@ -166,39 +212,85 @@ struct KutupCallback {
     error: Option<String>,
 }
 
-async fn kutup_callback(State(st): State<AppState>, Query(q): Query<KutupCallback>) -> ApiResult<Response> {
-    let Some(o) = &st.oidc else { return Err(ApiError::NotFound) };
-    let fail = |why: &str| Ok(axum::response::Redirect::to(&format!("/?login_error={why}")).into_response());
+async fn kutup_callback(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<KutupCallback>,
+) -> ApiResult<Response> {
+    let Some(o) = &st.oidc else {
+        return Err(ApiError::NotFound);
+    };
+    let clear = crate::oidc_client::clear_state_cookie(st.cfg.cookie_secure);
+    let to = |path: &str| Ok(redirect_with_cookie(path, &clear));
     if q.error.is_some() {
-        return fail("denied");
+        return to("/?login_error=denied");
     }
-    let (Some(code), Some(state)) = (q.code, q.state) else { return fail("failed") };
-    let (claims, next) = match o.finish(&code, &state).await {
+    let (Some(code), Some(state)) = (q.code, q.state) else {
+        return to("/?login_error=failed");
+    };
+    let cookie_state = crate::oidc_client::read_state_cookie(&headers);
+    let done = match o.finish(&code, &state, cookie_state.as_deref()).await {
         Ok(x) => x,
         Err(e) => {
             tracing::warn!("Kutup sign-in failed: {e:#}");
-            return fail("failed");
+            return to("/?login_error=failed");
         }
     };
+    let claims = &done.claims;
     let now = now();
-    let user_id = match db::oidc_user(&st.pool, &claims, &o.cfg, now).await? {
+
+    // a signed-in user asked to link this account to their local user
+    if let Some(user_id) = done.link {
+        if !claims.allowed(&o.cfg) {
+            return to("/settings?link_error=denied");
+        }
+        return match db::link_oidc(&st.pool, user_id, &claims.sub).await? {
+            Ok(()) => {
+                tracing::info!(user_id, account = %claims.username, "local user linked to a Kutup account");
+                to("/settings?linked=1")
+            }
+            Err(e) => {
+                tracing::info!(user_id, account = %claims.username, "linking refused: {e:?}");
+                to(&format!("/settings?link_error={}", e.code()))
+            }
+        };
+    }
+
+    let user_id = match db::oidc_user(&st.pool, claims, &o.cfg, now).await? {
         Ok(id) => id,
         Err(why) => {
-            tracing::info!(user = %claims.username, "Kutup sign-in refused: {why}");
-            return fail("denied");
+            tracing::info!(account = %claims.username, sub = %claims.sub, "Kutup sign-in refused: {}", why.reason());
+            return to(&format!("/?login_error={}", why.code()));
         }
     };
+    // a session that began here ends at a fixed time, so that group changes take effect
+    let absolute = now + st.oidc_session_secs();
+    let max_age = st.session_secs().min(st.oidc_session_secs());
     let token = auth::new_token();
     db::touch_login(&st.pool, user_id, now).await?;
-    db::create_session(&st.pool, &auth::hash_token(&token), user_id, now, now + st.session_secs()).await?;
-    let cookie = auth::session_cookie(&token, st.session_secs(), st.cfg.cookie_secure);
-    let mut r = axum::response::Redirect::to(&next).into_response();
-    r.headers_mut().insert(header::SET_COOKIE, cookie.parse().map_err(|e: header::InvalidHeaderValue| ApiError::Internal(e.into()))?);
+    db::create_session(
+        &st.pool,
+        &auth::hash_token(&token),
+        user_id,
+        now,
+        now + max_age,
+        Some(absolute),
+    )
+    .await?;
+    let cookie = auth::session_cookie(&token, max_age, st.cfg.cookie_secure);
+    let mut r = redirect_with_cookie(&done.next, &clear);
+    r.headers_mut().append(
+        header::SET_COOKIE,
+        cookie
+            .parse()
+            .map_err(|e: header::InvalidHeaderValue| ApiError::Internal(e.into()))?,
+    );
     Ok(r)
 }
 
 async fn login(
     State(st): State<AppState>,
+    ip: ClientIp,
     headers: HeaderMap,
     Json(b): Json<LoginBody>,
 ) -> ApiResult<Response> {
@@ -207,16 +299,17 @@ async fn login(
         return Err(ApiError::Forbidden("sign in with Kutup"));
     }
     let now = now();
-    if st.limiter.lock().unwrap().blocked(now) {
+    let (client, username) = (ip.key(), b.username.trim());
+    if st.limiter.lock().unwrap().blocked(&client, username, now) {
         return Err(ApiError::TooManyRequests);
     }
-    let user = db::user_auth(&st.pool, b.username.trim()).await?;
+    let user = db::user_auth(&st.pool, username).await?;
     let hash = user.as_ref().map(|u| u.password_hash.clone());
     let ok = auth::verify_password_async(b.password, hash).await;
     let user = match user {
         Some(u) if ok && !u.disabled => u,
         _ => {
-            st.limiter.lock().unwrap().fail(now);
+            st.limiter.lock().unwrap().fail(&client, username, now);
             tokio::time::sleep(Duration::from_secs(1)).await;
             return Err(ApiError::WrongPassword);
         }
@@ -229,6 +322,7 @@ async fn login(
         user.id,
         now,
         now + st.session_secs(),
+        None,
     )
     .await?;
     let cookie = auth::session_cookie(&token, st.session_secs(), st.cfg.cookie_secure);

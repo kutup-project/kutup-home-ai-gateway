@@ -5,6 +5,10 @@
 //! Flow: `start()` → provider's authorize URL (state, nonce, PKCE S256) → provider redirects to
 //! `<public url>/auth/kutup/callback` → `finish()` exchanges the code (client_secret_basic),
 //! verifies the ID token (signature via JWKS, iss, aud, exp, nonce) and returns the claims.
+//!
+//! The `state` is also set as a short-lived cookie when a sign-in starts and must come back
+//! with the callback, so a callback only completes in the browser that started the sign-in
+//! (login CSRF). Sign-ins in progress are bounded per client and in total.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,6 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
+use axum::http::{HeaderMap, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use p256::ecdsa::signature::Verifier as _;
@@ -43,10 +48,11 @@ pub struct OidcConfig {
     /// Keep the username + passphrase form as well.
     #[serde(default = "yes")]
     pub password_login: bool,
-    /// Create a local user on first sign-in (else only existing usernames can sign in).
+    /// Create a local user on first sign-in (else only accounts already linked to a local user
+    /// can sign in). A local user is never linked by its name alone.
     #[serde(default = "yes")]
     pub auto_create: bool,
-    /// Members of this group are admins here (synced at each sign-in); null = leave as is.
+    /// Members of this group are admins here (synced at each sign-in); "" = leave as is.
     #[serde(default = "default_admin_group")]
     pub admin_group: Option<String>,
     /// Only members of these groups may sign in (empty = everyone the provider lets through).
@@ -69,7 +75,7 @@ pub struct Claims {
 
 impl Claims {
     pub fn is_admin(&self, cfg: &OidcConfig) -> Option<bool> {
-        cfg.admin_group.as_ref().map(|g| self.groups.iter().any(|x| x == g))
+        cfg.admin_group.as_ref().filter(|g| !g.is_empty()).map(|g| self.groups.iter().any(|x| x == g))
     }
     pub fn allowed(&self, cfg: &OidcConfig) -> bool {
         cfg.allowed_groups.is_empty() || cfg.allowed_groups.iter().any(|g| self.groups.contains(g))
@@ -95,7 +101,60 @@ struct Pending {
     verifier: String,
     nonce: String,
     next: String,
+    /// Who started it (an address or network), to bound sign-ins in progress per client.
+    client: String,
+    /// Set when a signed-in local user started this to link the account to that user.
+    link: Option<i64>,
     created: Instant,
+}
+
+/// A completed sign-in.
+#[derive(Debug)]
+pub struct Finished {
+    pub claims: Claims,
+    /// Local path to land on.
+    pub next: String,
+    /// The local user that asked to be linked to this account (see [`Oidc::start`]).
+    pub link: Option<i64>,
+}
+
+/// How long a started sign-in stays valid.
+const PENDING_SECS: u64 = 600;
+/// Sign-ins in progress per client; the oldest of that client is dropped beyond this.
+const MAX_PENDING_PER_CLIENT: usize = 20;
+/// Sign-ins in progress in total; the oldest is dropped beyond this.
+const MAX_PENDING: usize = 10_000;
+
+/// Cookie that ties a sign-in to the browser that started it.
+pub const STATE_COOKIE: &str = "kutup_oidc_state";
+
+/// `Set-Cookie` value for the state of a sign-in that just started.
+pub fn state_cookie(state: &str, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{STATE_COOKIE}={state}; Path=/auth/kutup; HttpOnly; SameSite=Lax; Max-Age={PENDING_SECS}{secure}")
+}
+
+/// `Set-Cookie` value that removes the state cookie.
+pub fn clear_state_cookie(secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{STATE_COOKIE}=; Path=/auth/kutup; HttpOnly; SameSite=Lax; Max-Age=0{secure}")
+}
+
+/// The state cookie of a request.
+pub fn read_state_cookie(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, v)| *k == STATE_COOKIE && !v.is_empty())
+        .map(|(_, v)| v.to_string())
+}
+
+/// Compares without stopping at the first difference.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
 pub struct Oidc {
@@ -113,12 +172,15 @@ fn random_b64(n: usize) -> String {
     URL_SAFE_NO_PAD.encode(b)
 }
 
-/// Only local paths are allowed as the place to land after sign-in.
-pub fn safe_next(next: Option<&str>) -> String {
-    match next {
-        Some(n) if n.starts_with('/') && !n.starts_with("//") && !n.starts_with("/\\") && n.len() < 2048 => n.to_string(),
-        _ => "/".into(),
-    }
+/// Only a local path may be the place to land after sign-in: it starts with a single `/`
+/// (not `//` or `/\`), has no control characters and no backslashes. Anything else becomes `/`.
+pub fn safe_next(next: &str) -> &str {
+    let ok = next.starts_with('/')
+        && !next.starts_with("//")
+        && !next.contains('\\')
+        && !next.chars().any(char::is_control)
+        && next.len() < 2048;
+    if ok { next } else { "/" }
 }
 
 impl Oidc {
@@ -184,8 +246,10 @@ impl Oidc {
         Ok(out)
     }
 
-    /// The provider's authorize URL for a new sign-in that lands on `next` afterwards.
-    pub async fn start(&self, next: &str) -> anyhow::Result<String> {
+    /// Starts a sign-in that lands on `next` afterwards: the provider's authorize URL and the
+    /// state to set as a cookie ([`state_cookie`]). `client` names who asked (bounds sign-ins in
+    /// progress per client); `link` is the signed-in local user to link the account to, if any.
+    pub async fn start(&self, next: &str, client: &str, link: Option<i64>) -> anyhow::Result<(String, String)> {
         let (d, _) = self.meta(false).await?;
         let state = random_b64(24);
         let nonce = random_b64(24);
@@ -193,11 +257,32 @@ impl Oidc {
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         {
             let mut p = self.pending.lock().unwrap();
-            p.retain(|_, x| x.created.elapsed() < Duration::from_secs(600));
-            if p.len() > 1000 {
-                bail!("too many sign-ins in progress");
+            p.retain(|_, x| x.created.elapsed() < Duration::from_secs(PENDING_SECS));
+            let oldest = |p: &HashMap<String, Pending>, only: Option<&str>| {
+                p.iter()
+                    .filter(|(_, x)| only.is_none_or(|c| x.client == c))
+                    .min_by_key(|(_, x)| x.created)
+                    .map(|(k, _)| k.clone())
+            };
+            while p.values().filter(|x| x.client == client).count() >= MAX_PENDING_PER_CLIENT {
+                let Some(k) = oldest(&p, Some(client)) else { break };
+                p.remove(&k);
             }
-            p.insert(state.clone(), Pending { verifier, nonce: nonce.clone(), next: safe_next(Some(next)), created: Instant::now() });
+            while p.len() >= MAX_PENDING {
+                let Some(k) = oldest(&p, None) else { break };
+                p.remove(&k);
+            }
+            p.insert(
+                state.clone(),
+                Pending {
+                    verifier,
+                    nonce: nonce.clone(),
+                    next: safe_next(next).to_string(),
+                    client: client.to_string(),
+                    link,
+                    created: Instant::now(),
+                },
+            );
         }
         let mut u = url::Url::parse(&d.authorization_endpoint)?;
         u.query_pairs_mut()
@@ -209,13 +294,17 @@ impl Oidc {
             .append_pair("nonce", &nonce)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256");
-        Ok(u.into())
+        Ok((u.into(), state))
     }
 
-    /// Completes a sign-in: returns the verified claims and where to go next.
-    pub async fn finish(&self, code: &str, state: &str) -> anyhow::Result<(Claims, String)> {
+    /// Completes a sign-in: returns the verified claims and where to go next. `cookie_state` is
+    /// the request's state cookie ([`read_state_cookie`]); it must equal `state`.
+    pub async fn finish(&self, code: &str, state: &str, cookie_state: Option<&str>) -> anyhow::Result<Finished> {
+        if !cookie_state.is_some_and(|c| same(c, state)) {
+            bail!("the sign-in was not started in this browser (state cookie missing or different)");
+        }
         let p = self.pending.lock().unwrap().remove(state).ok_or_else(|| anyhow!("unknown or expired sign-in (state)"))?;
-        if p.created.elapsed() > Duration::from_secs(600) {
+        if p.created.elapsed() > Duration::from_secs(PENDING_SECS) {
             bail!("sign-in took too long");
         }
         let (d, _) = self.meta(false).await?;
@@ -238,7 +327,7 @@ impl Oidc {
         }
         let id_token = body["id_token"].as_str().ok_or_else(|| anyhow!("no id_token"))?;
         let claims = self.verify(id_token, &p.nonce).await?;
-        Ok((claims, p.next))
+        Ok(Finished { claims, next: p.next, link: p.link })
     }
 
     async fn verify(&self, jwt: &str, nonce: &str) -> anyhow::Result<Claims> {
@@ -334,6 +423,9 @@ mod tests {
         let c = o.verify(&sign(&key, "k1", good.clone()), "n").await.unwrap();
         assert_eq!((c.sub.as_str(), c.username.as_str()), ("u1", "alice"));
         assert_eq!(c.is_admin(&o.cfg), Some(true));
+        let mut local_roles = o.cfg.clone();
+        local_roles.admin_group = Some(String::new());
+        assert_eq!(c.is_admin(&local_roles), None, "an empty admin_group leaves roles alone");
         assert!(o.verify(&sign(&key, "k1", good.clone()), "other").await.is_err(), "nonce");
         let mut bad = good.clone();
         bad["aud"] = "chat".into();
@@ -341,9 +433,70 @@ mod tests {
         let other = SigningKey::from_bytes(&[8u8; 32].into()).unwrap();
         assert!(o.verify(&sign(&other, "k1", good), "n").await.is_err(), "signature");
         // the authorize URL carries PKCE and the registered redirect
-        let u = o.start("/books/3").await.unwrap();
+        let (u, state) = o.start("/books/3", "192.0.2.1", None).await.unwrap();
         assert!(u.contains("code_challenge_method=S256") && u.contains("redirect_uri=https%3A%2F%2Fbooks.example.com%2Fauth%2Fkutup%2Fcallback"));
-        assert_eq!(safe_next(Some("//evil.com")), "/");
+        assert!(u.contains(&format!("state={state}")));
+
+        // the callback needs the state cookie of the browser that started the sign-in
+        let e = o.finish("code", &state, None).await.unwrap_err().to_string();
+        assert!(e.contains("state cookie"), "{e}");
+        let e = o.finish("code", &state, Some("another-state")).await.unwrap_err().to_string();
+        assert!(e.contains("state cookie"), "{e}");
+        assert!(o.pending.lock().unwrap().contains_key(&state), "a foreign callback does not use up the sign-in");
+
+        // sign-ins in progress are bounded per client; other clients are not affected
+        for _ in 0..MAX_PENDING_PER_CLIENT + 5 {
+            o.start("/", "198.51.100.7", None).await.unwrap();
+        }
+        let p = o.pending.lock().unwrap();
+        assert_eq!(p.values().filter(|x| x.client == "198.51.100.7").count(), MAX_PENDING_PER_CLIENT);
+        assert!(p.contains_key(&state));
+        drop(p);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn next_must_be_a_local_path() {
+        for ok in ["/", "/books/3", "/a?b=c&d=e#f", "/a/b//c", "/%2f%2fevil.example", "/ü"] {
+            assert_eq!(safe_next(ok), ok, "{ok:?}");
+        }
+        for bad in [
+            "",
+            "books",
+            "https://evil.example",
+            "//evil.example",
+            "/\\evil.example",
+            "/\t/evil.example",
+            "/a\\b",
+            "/a\nSet-Cookie: x=y",
+            "/a\rb",
+            "/a\0b",
+            "/a\u{7f}b",
+            "/a\u{85}b",
+            " /a",
+        ] {
+            assert_eq!(safe_next(bad), "/", "{bad:?}");
+        }
+        assert_eq!(safe_next(&format!("/{}", "a".repeat(3000))), "/");
+        // whatever comes back is a valid Location header (no panic in the redirect)
+        for s in ["/a\nb", "/\t/x", "/ok", "/\u{0}"] {
+            let _ = axum::response::Redirect::to(safe_next(s));
+        }
+    }
+
+    #[test]
+    fn state_cookie_round_trip() {
+        let c = state_cookie("abc", true);
+        assert!(c.starts_with("kutup_oidc_state=abc;"));
+        for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Max-Age=600", "Path=/auth/kutup"] {
+            assert!(c.contains(attr), "{attr}");
+        }
+        assert!(!state_cookie("abc", false).contains("Secure"));
+        assert!(clear_state_cookie(true).contains("Max-Age=0"));
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, "a=1; kutup_oidc_state=abc; b=2".parse().unwrap());
+        assert_eq!(read_state_cookie(&h).as_deref(), Some("abc"));
+        assert_eq!(read_state_cookie(&HeaderMap::new()), None);
+        assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "abcd"));
     }
 }

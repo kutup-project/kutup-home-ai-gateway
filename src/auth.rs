@@ -4,7 +4,7 @@
 //! - The cookie holds a random 256-bit token; the database only stores its SHA-256.
 //! - State-changing requests must come from an allowed Origin (CSRF protection on top of SameSite=Strict).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
@@ -24,9 +24,14 @@ use crate::now;
 pub const COOKIE: &str = "kutup_ai_chat_session";
 pub const MIN_PASSWORD_CHARS: usize = 12;
 const MAX_PASSWORD_CHARS: usize = 1024;
-/// Failed logins allowed per window before answering 429.
-const MAX_FAILURES: usize = 10;
+/// Failed logins allowed per window before answering 429: from one client (address), and for
+/// one username from all clients together. The second is higher so that one client cannot
+/// lock a user out by guessing wrong on purpose, while guessing from many addresses is slowed.
+const MAX_FAILURES_PER_CLIENT: usize = 10;
+const MAX_FAILURES_PER_USER: usize = 50;
 const FAILURE_WINDOW_SECS: i64 = 15 * 60;
+/// Clients and usernames tracked at once; beyond this the least recently failed is forgotten.
+const MAX_TRACKED: usize = 10_000;
 
 /// Verified against when the username does not exist, so both cases take the same time.
 static DUMMY_HASH: LazyLock<String> =
@@ -144,27 +149,78 @@ pub fn check_origin(
     }
 }
 
-/// Sliding-window counter of failed logins (process-wide).
+/// Sliding-window counters of failed logins, per client and per username.
 #[derive(Default)]
 pub struct LoginLimiter {
-    failures: VecDeque<i64>,
+    clients: Failures,
+    users: Failures,
+}
+
+#[derive(Default)]
+struct Failures(HashMap<String, VecDeque<i64>>);
+
+impl Failures {
+    fn count(&mut self, key: &str, now: i64) -> usize {
+        let Some(q) = self.0.get_mut(key) else {
+            return 0;
+        };
+        while q.front().is_some_and(|t| *t <= now - FAILURE_WINDOW_SECS) {
+            q.pop_front();
+        }
+        if q.is_empty() {
+            self.0.remove(key);
+            return 0;
+        }
+        q.len()
+    }
+
+    fn add(&mut self, key: &str, now: i64, max: usize) {
+        if !self.0.contains_key(key) && self.0.len() >= MAX_TRACKED {
+            self.0
+                .retain(|_, q| q.back().is_some_and(|t| *t > now - FAILURE_WINDOW_SECS));
+            if self.0.len() >= MAX_TRACKED
+                && let Some(oldest) = self
+                    .0
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+            {
+                self.0.remove(&oldest);
+            }
+        }
+        let q = self.0.entry(key.to_string()).or_default();
+        q.push_back(now);
+        // more than the limit is never needed to decide
+        while q.len() > max {
+            q.pop_front();
+        }
+    }
+}
+
+/// Usernames are compared without case; anything longer than a username is one bucket.
+fn user_key(username: &str) -> String {
+    username.chars().take(64).flat_map(char::to_lowercase).collect()
 }
 
 impl LoginLimiter {
-    pub fn blocked(&mut self, now: i64) -> bool {
-        while self
-            .failures
-            .front()
-            .is_some_and(|t| *t <= now - FAILURE_WINDOW_SECS)
-        {
-            self.failures.pop_front();
-        }
-        self.failures.len() >= MAX_FAILURES
+    /// `client` is the client's key ([`crate::client_ip::client_key`]).
+    pub fn blocked(&mut self, client: &str, username: &str, now: i64) -> bool {
+        self.clients.count(client, now) >= MAX_FAILURES_PER_CLIENT
+            || self.users.count(&user_key(username), now) >= MAX_FAILURES_PER_USER
     }
 
-    pub fn fail(&mut self, now: i64) {
-        self.failures.push_back(now);
+    pub fn fail(&mut self, client: &str, username: &str, now: i64) {
+        self.clients.add(client, now, MAX_FAILURES_PER_CLIENT);
+        self.users
+            .add(&user_key(username), now, MAX_FAILURES_PER_USER);
     }
+}
+
+/// When a session that is used at `now` expires: `session_secs` later, but not after its
+/// fixed end (sessions that began with Kutup sign-in have one).
+pub fn sliding_expiry(now: i64, session_secs: i64, absolute: Option<i64>) -> i64 {
+    let sliding = now + session_secs;
+    absolute.map_or(sliding, |a| a.min(sliding))
 }
 
 /// Extractor: a logged-in, enabled user. Also enforces the Origin check.
@@ -184,9 +240,10 @@ impl FromRequestParts<AppState> for CurrentUser {
         let user = db::session_user(&st.pool, &token_hash, now)
             .await?
             .ok_or(ApiError::Unauthorized)?;
-        // sliding expiry, written at most once per hour
+        // sliding expiry, written at most once per hour; never past the session's fixed end
         if now - user.last_seen > 3600 {
-            db::touch_session(&st.pool, &token_hash, now, now + st.session_secs()).await?;
+            let until = sliding_expiry(now, st.session_secs(), user.absolute_expires_at);
+            db::touch_session(&st.pool, &token_hash, now, until).await?;
         }
         Ok(CurrentUser { user, token_hash })
     }
@@ -280,13 +337,46 @@ mod tests {
     }
 
     #[test]
-    fn limiter_window() {
+    fn limiter_is_per_client_and_per_username() {
         let mut l = LoginLimiter::default();
-        for _ in 0..MAX_FAILURES {
-            assert!(!l.blocked(1000));
-            l.fail(1000);
+        for _ in 0..MAX_FAILURES_PER_CLIENT {
+            assert!(!l.blocked("192.0.2.1", "alice", 1000));
+            l.fail("192.0.2.1", "alice", 1000);
         }
-        assert!(l.blocked(1000));
-        assert!(!l.blocked(1000 + FAILURE_WINDOW_SECS));
+        assert!(l.blocked("192.0.2.1", "alice", 1000));
+        assert!(l.blocked("192.0.2.1", "bob", 1000), "the client is blocked for every username");
+        // nobody else is locked out: not alice from her own address, not other users
+        assert!(!l.blocked("198.51.100.2", "alice", 1000));
+        assert!(!l.blocked("198.51.100.2", "bob", 1000));
+        assert!(!l.blocked("192.0.2.1", "alice", 1000 + FAILURE_WINDOW_SECS));
+
+        // guessing one username from many addresses is slowed down as well
+        let mut l = LoginLimiter::default();
+        for i in 0..MAX_FAILURES_PER_USER {
+            l.fail(&format!("203.0.113.{i}"), "Alice", 2000);
+        }
+        assert!(l.blocked("198.51.100.2", "alice", 2000));
+        assert!(!l.blocked("198.51.100.2", "bob", 2000));
+        assert!(!l.blocked("198.51.100.2", "alice", 2000 + FAILURE_WINDOW_SECS));
+    }
+
+    #[test]
+    fn limiter_memory_is_bounded() {
+        let mut l = LoginLimiter::default();
+        for i in 0..MAX_TRACKED + 500 {
+            l.fail(&format!("client-{i}"), &format!("user-{i}"), 1000 + i as i64 / 100);
+        }
+        assert!(l.clients.0.len() <= MAX_TRACKED && l.users.0.len() <= MAX_TRACKED);
+        for _ in 0..1000 {
+            l.fail("one", "one", 5000);
+        }
+        assert_eq!(l.clients.0["one"].len(), MAX_FAILURES_PER_CLIENT);
+    }
+
+    #[test]
+    fn fixed_end_caps_the_sliding_expiry() {
+        assert_eq!(sliding_expiry(100, 1000, None), 1100);
+        assert_eq!(sliding_expiry(100, 1000, Some(5000)), 1100);
+        assert_eq!(sliding_expiry(100, 1000, Some(500)), 500);
     }
 }

@@ -6,9 +6,13 @@
 //! - /api/*: admin API for the static admin UI in `web/`
 //!
 //! Usage:
-//!   kutup-ai-gateway [CONFIG]                          run (default /etc/kutup-ai-gateway/config.toml)
-//!   kutup-ai-gateway create-admin USERNAME [CONFIG]    create an admin (prompts for the passphrase)
-//!   kutup-ai-gateway reset-password USERNAME [CONFIG]  new passphrase, signed out everywhere
+//!   kutup-ai-gateway [CONFIG]                               run
+//!   kutup-ai-gateway create-admin USERNAME [CONFIG]         create an admin (prompts for the passphrase)
+//!   kutup-ai-gateway reset-password USERNAME [CONFIG]       new passphrase, signed out everywhere
+//!   kutup-ai-gateway link-oidc USERNAME SUBJECT [CONFIG]    link a local user to a sign-in provider account
+//!   kutup-ai-gateway unlink-oidc USERNAME [CONFIG]          remove that link, signed out everywhere
+//!
+//! CONFIG defaults to $KUTUP_AI_GATEWAY_CONFIG, then /etc/kutup-ai-gateway/config.toml.
 
 mod api;
 mod auth;
@@ -53,12 +57,25 @@ pub fn now_ms() -> i64 {
 
 const USAGE: &str = "usage: kutup-ai-gateway [CONFIG]
        kutup-ai-gateway create-admin USERNAME [CONFIG]
-       kutup-ai-gateway reset-password USERNAME [CONFIG]";
+       kutup-ai-gateway reset-password USERNAME [CONFIG]
+       kutup-ai-gateway link-oidc USERNAME SUBJECT [CONFIG]
+       kutup-ai-gateway unlink-oidc USERNAME [CONFIG]
+       kutup-ai-gateway --help | --version
+
+CONFIG defaults to $KUTUP_AI_GATEWAY_CONFIG, then /etc/kutup-ai-gateway/config.toml.";
 
 fn config_path(arg: Option<String>) -> PathBuf {
     arg.map(PathBuf::from)
         .or_else(|| std::env::var_os("KUTUP_AI_GATEWAY_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| "/etc/kutup-ai-gateway/config.toml".into())
+}
+
+/// A change to a local user, made from the command line.
+enum UserCommand {
+    CreateAdmin { password: String },
+    ResetPassword { password: String },
+    LinkOidc { subject: String },
+    UnlinkOidc,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -68,25 +85,41 @@ fn main() -> anyhow::Result<()> {
             .enable_all()
             .build()
     };
+    let arg = |i: usize| args.get(i).cloned();
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
         }
-        Some(cmd @ ("create-admin" | "reset-password")) => {
-            let Some(username) = args.get(1).cloned() else {
+        Some("-V" | "--version") => {
+            println!("kutup-ai-gateway {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(cmd @ ("create-admin" | "reset-password" | "link-oidc" | "unlink-oidc")) => {
+            let Some(username) = arg(1) else {
                 bail!("{USAGE}");
             };
-            let path = config_path(args.get(2).cloned());
-            let password = prompt_new_password()?;
-            rt()?.block_on(user_command(
-                cmd == "create-admin",
-                username,
-                password,
-                path,
-            ))
+            let (command, path) = match cmd {
+                "link-oidc" => {
+                    let Some(subject) = arg(2).filter(|s| !s.trim().is_empty()) else {
+                        bail!("{USAGE}");
+                    };
+                    (UserCommand::LinkOidc { subject }, arg(3))
+                }
+                "unlink-oidc" => (UserCommand::UnlinkOidc, arg(2)),
+                "create-admin" => {
+                    let password = prompt_new_password()?;
+                    (UserCommand::CreateAdmin { password }, arg(2))
+                }
+                _ => {
+                    let password = prompt_new_password()?;
+                    (UserCommand::ResetPassword { password }, arg(2))
+                }
+            };
+            rt()?.block_on(user_command(command, username, config_path(path)))
         }
-        _ => rt()?.block_on(serve(config_path(args.first().cloned()))),
+        Some(other) if other.starts_with('-') => bail!("unknown option {other:?}\n{USAGE}"),
+        _ => rt()?.block_on(serve(config_path(arg(0)))),
     }
 }
 
@@ -102,30 +135,49 @@ fn prompt_new_password() -> anyhow::Result<String> {
     Ok(p1)
 }
 
-async fn user_command(
-    create: bool,
-    username: String,
-    password: String,
-    path: PathBuf,
-) -> anyhow::Result<()> {
+async fn user_command(command: UserCommand, username: String, path: PathBuf) -> anyhow::Result<()> {
     let cfg = config::load(&path)?;
     if auth::check_username(&username).is_err() {
         bail!("username: 1-32 characters, letters, digits, '.', '_' or '-'");
     }
     let pool = db::open(&cfg.db).await?;
-    let hash = auth::hash_password(&password)?;
-    if create {
-        db::create_user(&pool, &username, &hash, now())
-            .await?
-            .with_context(|| format!("user {username:?} already exists"))?;
-        println!("admin {username:?} created");
-    } else {
-        let user = db::user_auth(&pool, &username)
-            .await?
-            .with_context(|| format!("no user {username:?}"))?;
-        db::set_password(&pool, user.id, &hash, now()).await?;
-        db::delete_user_sessions(&pool, user.id, None).await?;
-        println!("passphrase of {username:?} reset; signed out everywhere");
+    let existing = db::user_auth(&pool, &username).await?;
+    let user = || existing.clone().with_context(|| format!("no user {username:?}"));
+    match command {
+        UserCommand::CreateAdmin { password } => {
+            let hash = auth::hash_password(&password)?;
+            db::create_user(&pool, &username, &hash, now())
+                .await?
+                .with_context(|| format!("user {username:?} already exists"))?;
+            println!("admin {username:?} created");
+        }
+        UserCommand::ResetPassword { password } => {
+            let user = user()?;
+            let hash = auth::hash_password(&password)?;
+            db::set_password(&pool, user.id, &hash, now()).await?;
+            db::delete_user_sessions(&pool, user.id, None).await?;
+            println!("passphrase of {username:?} reset; signed out everywhere");
+        }
+        UserCommand::LinkOidc { subject } => {
+            let user = user()?;
+            match db::link_oidc(&pool, user.id, subject.trim()).await? {
+                Ok(()) => println!("{username:?} is linked to the account with subject {:?}", subject.trim()),
+                Err(db::LinkError::InUse) => bail!("this account is linked to another local user"),
+                Err(db::LinkError::AlreadyLinked) => {
+                    bail!("{username:?} is linked to another account; run unlink-oidc first")
+                }
+                Err(db::LinkError::NoUser) => bail!("no user {username:?}"),
+            }
+        }
+        UserCommand::UnlinkOidc => {
+            let user = user()?;
+            if db::unlink_oidc(&pool, user.id).await? {
+                db::delete_user_sessions(&pool, user.id, None).await?;
+                println!("{username:?} is no longer linked; signed out everywhere");
+            } else {
+                println!("{username:?} was not linked");
+            }
+        }
     }
     pool.close().await;
     Ok(())
