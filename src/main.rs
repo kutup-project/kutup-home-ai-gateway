@@ -12,13 +12,18 @@
 
 mod api;
 mod auth;
+mod client_ip;
 mod config;
 mod crypto;
 mod db;
 mod oidc_client;
 mod error;
+mod limits;
 mod models;
 mod proxy;
+#[cfg(test)]
+mod proxy_tests;
+mod server;
 mod slots;
 mod upstreams;
 
@@ -212,6 +217,7 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         upstreams: registry,
         secret,
         limiter: Arc::default(),
+        ledger: Arc::default(),
         oidc: match &cfg.oidc {
             Some(o) => Some(Arc::new(oidc_client::Oidc::new(o.clone(), &cfg.allowed_origins[0]).context("[oidc]")?)),
             None => None,
@@ -221,9 +227,7 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", cfg.listen))?;
     info!(listen = %cfg.listen, config = %path.display(), "kutup-ai-gateway running");
-    axum::serve(listener, api::router(state))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    server::serve(listener, api::router(state), server::Limits::of(&cfg), shutdown()).await;
     pool.close().await;
     info!("stopped");
     Ok(())

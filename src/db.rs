@@ -249,22 +249,22 @@ fn json_list<S: serde::Serializer>(v: &Option<String>, s: S) -> Result<S::Ok, S:
 
 impl VirtualKey {
     /// `model` is "upstream/model". An entry "upstream/*" allows every model of that upstream.
+    /// No list (NULL) allows all models; a list that cannot be read allows none.
     pub fn allows(&self, model: &str) -> bool {
-        match self
-            .allowed_models
-            .as_deref()
-            .and_then(|t| serde_json::from_str::<Vec<String>>(t).ok())
-        {
-            None => true,
-            Some(list) => list.iter().any(|m| {
-                m.eq_ignore_ascii_case(model)
-                    || m.strip_suffix("/*").is_some_and(|up| {
-                        model
-                            .split_once('/')
-                            .is_some_and(|(u, _)| u.eq_ignore_ascii_case(up))
-                    })
-            }),
-        }
+        let Some(text) = self.allowed_models.as_deref() else {
+            return true;
+        };
+        let Ok(list) = serde_json::from_str::<Vec<String>>(text) else {
+            return false;
+        };
+        list.iter().any(|m| {
+            m.eq_ignore_ascii_case(model)
+                || m.strip_suffix("/*").is_some_and(|up| {
+                    model
+                        .split_once('/')
+                        .is_some_and(|(u, _)| u.eq_ignore_ascii_case(up))
+                })
+        })
     }
 
     pub fn expired(&self, now: i64) -> bool {
@@ -460,15 +460,24 @@ pub struct NewLog {
     pub ttft_ms: Option<i64>,
     /// First -> last chunk of a streamed answer (the model generating).
     pub gen_ms: Option<i64>,
+    /// The token counts are the gateway's estimate (the upstream reported no usage).
+    pub usage_estimated: bool,
+    /// Counts towards the key's limits.
+    pub counted: bool,
 }
 
 impl NewLog {
     /// (tokens, ms) that count towards the speed average: successful streamed answers with
-    /// at least two tokens and measurable generation time. Idle and queue time never count.
+    /// at least two tokens (as reported by the upstream) and measurable generation time. Idle and queue time never count.
     pub fn speed_sample(&self) -> Option<(i64, i64)> {
         let tokens = self.completion_tokens? - 1;
         let ms = self.gen_ms?;
-        (self.status < 400 && self.error.is_none() && tokens >= 1 && ms > 0).then_some((tokens, ms))
+        (self.status < 400
+            && self.error.is_none()
+            && !self.usage_estimated
+            && tokens >= 1
+            && ms > 0)
+            .then_some((tokens, ms))
     }
 }
 
@@ -477,8 +486,8 @@ pub async fn insert_log(pool: &SqlitePool, l: &NewLog) -> sqlx::Result<i64> {
     let mut tx = pool.begin().await?;
     let id = sqlx::query(
         "INSERT INTO request_log (key_id, upstream, model, endpoint, stream, session, end_user, started_at, queued_ms,
-             latency_ms, status, error, prompt_tokens, completion_tokens, ttft_ms, gen_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             latency_ms, status, error, prompt_tokens, completion_tokens, ttft_ms, gen_ms, usage_estimated, counted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(l.key_id)
     .bind(&l.upstream)
@@ -496,6 +505,8 @@ pub async fn insert_log(pool: &SqlitePool, l: &NewLog) -> sqlx::Result<i64> {
     .bind(l.completion_tokens)
     .bind(l.ttft_ms)
     .bind(l.gen_ms)
+    .bind(l.usage_estimated)
+    .bind(l.counted)
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
@@ -552,6 +563,8 @@ pub struct LogRow {
     pub error: Option<String>,
     pub prompt_tokens: Option<i64>,
     pub completion_tokens: Option<i64>,
+    /// The token counts are an estimate (no usage from the upstream).
+    pub usage_estimated: bool,
     /// Full prompt and response stored for this request.
     pub has_body: bool,
 }
@@ -567,6 +580,7 @@ pub async fn logs(
     sqlx::query_as(
         "SELECT r.id, r.key_id, k.name AS key_name, r.upstream, r.model, r.endpoint, r.stream, r.session, r.end_user,
                 r.started_at, r.queued_ms, r.latency_ms, r.status, r.error, r.prompt_tokens, r.completion_tokens,
+                r.usage_estimated,
                 EXISTS (SELECT 1 FROM request_bodies b WHERE b.log_id = r.id) AS has_body
          FROM request_log r LEFT JOIN virtual_keys k ON k.id = r.key_id
          WHERE (?1 IS NULL OR r.key_id = ?1) AND (?2 = 0 OR r.status >= 400) AND (?3 IS NULL OR r.id < ?3)
@@ -648,7 +662,8 @@ pub struct Usage {
     pub month: WindowUsage,
 }
 
-/// Usage of one key in rolling windows (successful requests and tokens).
+/// Usage of one key in rolling windows: the requests that count towards its limits
+/// (`counted`) and their tokens.
 pub async fn key_usage(pool: &SqlitePool, key_id: i64, now_ms: i64) -> sqlx::Result<Usage> {
     let w = |secs: i64| now_ms - secs * 1000;
     let row: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
@@ -661,7 +676,7 @@ pub async fn key_usage(pool: &SqlitePool, key_id: i64, now_ms: i64) -> sqlx::Res
             COUNT(CASE WHEN started_at > ?3 THEN 1 END),
             COALESCE(SUM(COALESCE(prompt_tokens,0) + COALESCE(completion_tokens,0)), 0),
             COUNT(*)
-         FROM request_log WHERE key_id = ?5 AND started_at > ?4 AND status < 400",
+         FROM request_log WHERE key_id = ?5 AND started_at > ?4 AND counted = 1",
     )
     .bind(w(3_600))
     .bind(w(86_400))
@@ -1095,6 +1110,7 @@ mod tests {
             endpoint: "chat/completions".into(),
             started_at: at,
             status,
+            counted: status < 400,
             latency_ms: Some(100),
             prompt_tokens: Some(p),
             completion_tokens: Some(c),
@@ -1216,6 +1232,7 @@ mod tests {
                     endpoint: "chat/completions".into(),
                     started_at: now - ago_s * 1000,
                     status,
+                    counted: status < 400,
                     prompt_tokens: Some(p),
                     completion_tokens: Some(c),
                     ..Default::default()
@@ -1233,6 +1250,7 @@ mod tests {
                 endpoint: "chat/completions".into(),
                 started_at: now - 1000,
                 status: 200,
+                counted: true,
                 ..Default::default()
             },
         )
@@ -1277,7 +1295,28 @@ mod tests {
                 requests: 3
             }
         );
-        assert_eq!(logs(&pool, None, true, None, 10).await.unwrap().len(), 1);
+        // a request the client abandoned after it was forwarded counts, with its estimate
+        insert_log(
+            &pool,
+            &NewLog {
+                key_id: Some(id),
+                upstream: "local".into(),
+                model: "model-a".into(),
+                endpoint: "chat/completions".into(),
+                started_at: now - 20_000,
+                status: 499,
+                counted: true,
+                usage_estimated: true,
+                prompt_tokens: Some(7),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let u = key_usage(&pool, id, now).await.unwrap();
+        assert_eq!(u.hour, WindowUsage { tokens: 22, requests: 3 });
+        assert!(logs(&pool, None, true, None, 10).await.unwrap()[0].usage_estimated);
+        assert_eq!(logs(&pool, None, true, None, 10).await.unwrap().len(), 2);
         assert_eq!(
             logs(&pool, Some(id), false, None, 10).await.unwrap()[0]
                 .key_name
@@ -1305,6 +1344,15 @@ mod tests {
         assert!(k.allows("api/gpt-4") && k.allows("API/GPT-4"));
         assert!(!k.allows("api/gpt-6"), "only the listed model of api");
         assert!(k.allows("local/anything") && !k.allows("localx/m"));
+        // a stored list that cannot be read allows nothing (not everything)
+        for broken in ["", "not json", "{}", r#"["local/*""#, r#"[1]"#, "null"] {
+            k.allowed_models = Some(broken.into());
+            assert!(!k.allows("local/anything"), "{broken:?}");
+        }
+        k.allowed_models = Some("[]".into());
+        assert!(!k.allows("local/anything"));
+        k.allowed_models = None;
+        assert!(k.allows("local/anything"));
         let ok = update_key(
             &pool,
             id,

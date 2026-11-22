@@ -18,8 +18,17 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     #[serde(default = "yes")]
     pub cookie_secure: bool,
+    /// Days an admin session lasts without being used.
     #[serde(default = "default_session_days")]
     pub session_days: u32,
+    /// Hours after which a session that began with Kutup sign-in ends, however active it is
+    /// (the next sign-in reads the account's groups again).
+    #[serde(default = "default_oidc_session_hours")]
+    pub oidc_session_hours: u32,
+    /// Reverse proxies in front of the gateway (addresses or CIDR networks). Only from these
+    /// is `X-Forwarded-For` believed; it is used to count failed sign-ins per client.
+    #[serde(default)]
+    pub trusted_proxies: Vec<crate::client_ip::Net>,
     /// Days of request log kept.
     #[serde(default = "default_retention")]
     pub log_retention_days: u32,
@@ -29,6 +38,23 @@ pub struct Config {
     /// Bytes of request and of response stored per request; longer content is cut.
     #[serde(default = "default_body_max")]
     pub body_max_bytes: usize,
+    /// Seconds a streaming client may take to accept the next piece of an answer; a client
+    /// that stopped reading is disconnected after this and its request ends.
+    #[serde(default = "default_client_write_timeout")]
+    pub client_write_timeout_secs: u64,
+    /// Largest non-streamed upstream response that is passed on (bytes).
+    #[serde(default = "default_response_max")]
+    pub response_max_bytes: usize,
+    /// Seconds a connection may take to send a request's headers. Also closes connections
+    /// that stay idle between requests for this long.
+    #[serde(default = "default_header_read_timeout")]
+    pub header_read_timeout_secs: u64,
+    /// Seconds a request body may stall while it is being received.
+    #[serde(default = "default_body_read_timeout")]
+    pub body_read_timeout_secs: u64,
+    /// Connections served at the same time; more wait in the listen backlog.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
     /// Key file for upstream API keys stored in the database (default: secret.key next to the db).
     pub secret_key_file: Option<PathBuf>,
     /// Upstreams from this file; more can be added in the admin UI.
@@ -147,6 +173,18 @@ impl Config {
         if self.session_days == 0 || self.log_retention_days == 0 {
             bail!("session_days and log_retention_days must be > 0");
         }
+        if self.oidc_session_hours == 0 {
+            bail!("oidc_session_hours must be > 0");
+        }
+        if self.client_write_timeout_secs == 0
+            || self.header_read_timeout_secs == 0
+            || self.body_read_timeout_secs == 0
+        {
+            bail!("client_write_timeout_secs, header_read_timeout_secs and body_read_timeout_secs must be > 0");
+        }
+        if self.response_max_bytes < 1024 || self.max_connections == 0 {
+            bail!("response_max_bytes must be at least 1024 and max_connections > 0");
+        }
         Ok(())
     }
 
@@ -183,6 +221,24 @@ fn yes() -> bool {
 }
 fn default_session_days() -> u32 {
     30
+}
+fn default_oidc_session_hours() -> u32 {
+    24
+}
+fn default_client_write_timeout() -> u64 {
+    120
+}
+fn default_response_max() -> usize {
+    64 * 1024 * 1024
+}
+fn default_header_read_timeout() -> u64 {
+    180
+}
+fn default_body_read_timeout() -> u64 {
+    60
+}
+fn default_max_connections() -> usize {
+    512
 }
 fn default_retention() -> u32 {
     90
@@ -230,6 +286,53 @@ mod tests {
             (3, 600, 50)
         );
         assert_eq!(u.context_lengths["model-a"], 262_144);
+    }
+
+    #[test]
+    fn global_defaults() {
+        let c = parse(OK).unwrap();
+        assert_eq!(c.listen, "127.0.0.1:8095".parse().unwrap());
+        assert_eq!((c.session_days, c.oidc_session_hours), (30, 24));
+        assert_eq!((c.log_retention_days, c.body_retention_days, c.body_max_bytes), (90, 30, 1_000_000));
+        assert_eq!((c.client_write_timeout_secs, c.response_max_bytes), (120, 64 * 1024 * 1024));
+        assert_eq!((c.header_read_timeout_secs, c.body_read_timeout_secs, c.max_connections), (180, 60, 512));
+        assert!(c.cookie_secure && c.trusted_proxies.is_empty() && c.oidc.is_none() && c.static_dir.is_none());
+        assert_eq!(c.secret_key_path(), PathBuf::from("/var/lib/kutup-ai-gateway/secret.key"));
+
+        let c = parse(&format!("trusted_proxies = ['127.0.0.1', '10.0.0.0/24']\n{OK}")).unwrap();
+        assert!(c.trusted_proxies[1].contains("10.0.0.9".parse().unwrap()));
+        assert!(parse(&format!("trusted_proxies = ['proxy.example.com']\n{OK}")).is_err());
+        assert!(parse(&format!("oidc_session_hours = 0\n{OK}")).is_err());
+        assert!(parse(&format!("no_such_key = 1\n{OK}")).is_err());
+    }
+
+    /// The example file is what a new installation starts from: it must load, as it is and
+    /// with every commented-out setting switched on.
+    #[test]
+    fn example_config_parses() {
+        let example = include_str!("../config.example.toml");
+        let c = parse(example).expect("config.example.toml");
+        assert_eq!(c.upstreams.len(), 1);
+        assert!(c.oidc.is_none());
+
+        let all: String = example
+            .lines()
+            .map(|l| {
+                let on = l.strip_prefix("# ").filter(|r| {
+                    r.starts_with('[')
+                        || r.split_once(" = ").is_some_and(|(k, _)| {
+                            !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                        })
+                });
+                format!("{}\n", on.unwrap_or(l))
+            })
+            .collect();
+        let c = parse(&all).expect("config.example.toml with the optional settings switched on");
+        let o = c.oidc.expect("[oidc] example");
+        assert_eq!(o.admin_group.as_deref(), Some("admins"));
+        assert!(o.password_login && o.auto_create);
+        assert!(!c.trusted_proxies.is_empty() && c.secret_key_file.is_some());
+        assert!(c.upstreams[0].api_key_env.is_some() && !c.upstreams[0].context_lengths.is_empty());
     }
 
     #[test]

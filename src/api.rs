@@ -32,6 +32,8 @@ pub struct AppState {
     pub upstreams: Registry,
     pub secret: Arc<Secret>,
     pub limiter: Arc<Mutex<LoginLimiter>>,
+    /// What requests in flight have reserved of their keys' limits.
+    pub ledger: Arc<crate::limits::Ledger>,
     pub oidc: Option<Arc<crate::oidc_client::Oidc>>,
 }
 

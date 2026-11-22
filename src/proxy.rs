@@ -1,11 +1,16 @@
 //! The OpenAI-compatible proxy: /v1/chat/completions, /v1/completions,
 //! /v1/embeddings and /v1/models.
 //!
-//! A request is authorized by its virtual key, routed by the "upstream/model"
-//! name, admitted through the upstream's session slots (queued if all are busy),
+//! A request is authorized by its virtual key (before its body is read), routed by the
+//! "upstream/model" name, checked against the key's limits (which reserves its share, see
+//! `limits`), admitted through the upstream's session slots (queued if all are busy),
 //! forwarded unchanged apart from the model name (and `stream_options.include_usage`
 //! for streams), and logged with its token usage. While a streaming request waits
 //! for a slot, the client gets SSE comments with its place in the queue.
+//!
+//! Every admitted request ends in exactly one log row, also when its client goes away:
+//! the row is written when the request's context is dropped. A request that ends without
+//! a usage report from the upstream is charged an estimate (`limits::estimate_tokens`).
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -13,7 +18,9 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt as _;
@@ -25,7 +32,22 @@ use tracing::warn;
 
 use crate::api::AppState;
 use crate::db::{self, NewLog, VirtualKey};
-use crate::slots::{Entry, Lease, QueueError};
+use crate::limits::{Refused, Reservation, estimate_tokens};
+use crate::slots::{Entry, Lease, Ticket};
+
+/// Status logged for a request whose client went away before it got an answer.
+const CLIENT_CLOSED: u16 = 499;
+const CLIENT_GONE: &str = "client disconnected";
+const CLIENT_STALLED: &str = "client stopped reading";
+/// Longest line of an upstream event stream that is looked into (for usage and stored
+/// answers); a longer line is passed on to the client but not read.
+const MAX_SSE_LINE: usize = 1024 * 1024;
+/// Tool calls of one answer that are kept for the stored body.
+const MAX_TOOL_CALLS: usize = 128;
+/// Bytes of an upstream error body that are read to find its message.
+const MAX_ERROR_BODY: usize = 64 * 1024;
+/// Largest `max_tokens` taken into a reservation.
+const MAX_RESERVED_OUTPUT: i64 = 10_000_000;
 
 /// OpenAI-style error response.
 pub fn oai_error(status: StatusCode, kind: &str, message: &str) -> Response {
@@ -96,64 +118,20 @@ pub async fn authenticate(st: &AppState, headers: &HeaderMap) -> Result<VirtualK
     Ok(key)
 }
 
-/// Refuses a request when one of the key's limits is reached.
-#[allow(clippy::result_large_err)]
-async fn check_limits(st: &AppState, key: &VirtualKey) -> Result<(), Response> {
-    let l = &key.limits;
-    let limited = [
-        l.hour_tokens,
-        l.day_tokens,
-        l.week_tokens,
-        l.month_tokens,
-        l.hour_requests,
-        l.day_requests,
-        l.week_requests,
-        l.month_requests,
-    ]
-    .iter()
-    .any(Option::is_some);
-    if !limited {
-        return Ok(());
+/// Extractor: the virtual key of the request. It runs before the body is read, so a request
+/// without a valid key is answered without buffering what it sends.
+pub struct ApiKey(pub VirtualKey);
+
+impl FromRequestParts<AppState> for ApiKey {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        authenticate(st, &parts.headers).await.map(ApiKey)
     }
-    let u = db::key_usage(&st.pool, key.id, crate::now_ms())
-        .await
-        .map_err(|_| {
-            oai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "database error",
-            )
-        })?;
-    let checks = [
-        ("hour", "tokens", l.hour_tokens, u.hour.tokens),
-        ("hour", "requests", l.hour_requests, u.hour.requests),
-        ("day", "tokens", l.day_tokens, u.day.tokens),
-        ("day", "requests", l.day_requests, u.day.requests),
-        ("week", "tokens", l.week_tokens, u.week.tokens),
-        ("week", "requests", l.week_requests, u.week.requests),
-        ("30 days", "tokens", l.month_tokens, u.month.tokens),
-        ("30 days", "requests", l.month_requests, u.month.requests),
-    ];
-    for (window, kind, limit, used) in checks {
-        if let Some(limit) = limit
-            && used >= limit
-        {
-            return Err(oai_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                &format!("usage limit reached for this key: {limit} {kind} per {window}"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// GET /v1/models: the models this key may use, with context lengths.
-pub async fn list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let key = match authenticate(&st, &headers).await {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
+pub async fn list_models(State(st): State<AppState>, ApiKey(key): ApiKey) -> Response {
     let data: Vec<Value> = crate::models::all(&st.upstreams, &st.catalog)
         .into_iter()
         .filter(|m| key.allows(&m.id))
@@ -170,93 +148,244 @@ pub async fn list_models(State(st): State<AppState>, headers: HeaderMap) -> Resp
     Json(json!({ "object": "list", "data": data })).into_response()
 }
 
-pub async fn chat_completions(state: State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    proxy(state, headers, body, "chat/completions").await
+// The key is extracted before the body: an unauthenticated request never has its body read.
+
+pub async fn chat_completions(
+    st: State<AppState>,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    proxy(st, key, headers, body, "chat/completions").await
 }
 
-pub async fn completions(state: State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    proxy(state, headers, body, "completions").await
+pub async fn completions(
+    st: State<AppState>,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    proxy(st, key, headers, body, "completions").await
 }
 
-pub async fn embeddings(state: State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    proxy(state, headers, body, "embeddings").await
+pub async fn embeddings(
+    st: State<AppState>,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    proxy(st, key, headers, body, "embeddings").await
 }
 
-/// Everything known about one request, for its log row.
+/// How a request ended.
+struct Outcome {
+    status: u16,
+    error: Option<String>,
+    /// (prompt, completion) tokens as reported by the upstream.
+    usage: (Option<i64>, Option<i64>),
+    /// Bytes of answer text that reached the gateway (to estimate when there is no usage).
+    out_bytes: usize,
+}
+
+impl Outcome {
+    fn failed(status: u16, error: impl Into<String>) -> Self {
+        Outcome {
+            status,
+            error: Some(error.into()),
+            usage: (None, None),
+            out_bytes: 0,
+        }
+    }
+}
+
+/// Everything known about one admitted request, for its log row. The row is written exactly
+/// once: by [`Ctx::finish`], or when the context is dropped without it (the handler was
+/// cancelled because the client went away).
 struct Ctx {
+    st: AppState,
     log: NewLog,
     started: Instant,
     /// Full content, for keys that store prompts and responses.
     body: Option<db::Body>,
-    max_bytes: usize,
+    /// The request's share of its key's limits, given back when the row is written.
+    reservation: Option<Reservation>,
+    /// Estimated prompt tokens (from the size of the forwarded request).
+    est_prompt: i64,
+    /// The request was sent to the upstream (so it cost something there).
+    forwarded: bool,
+    done: bool,
 }
 
 impl Ctx {
     /// Adds the answer to the stored body (if this key stores bodies).
     fn answer(&mut self, c: &Collected) {
+        let max = self.st.cfg.body_max_bytes;
         if let Some(b) = &mut self.body {
-            let (resp, cut1) = cap(&c.text, self.max_bytes);
-            let (reason, cut2) = cap(&c.reasoning, self.max_bytes);
+            let (resp, cut1) = cap(&c.text, max);
+            let (reason, cut2) = cap(&c.reasoning, max);
             b.response = Some(resp).filter(|s| !s.is_empty());
             b.reasoning = Some(reason).filter(|s| !s.is_empty());
             b.tool_calls = (!c.tool_calls.is_empty())
                 .then(|| serde_json::to_string(&c.tool_calls).unwrap_or_default());
-            b.truncated |= cut1 || cut2;
+            b.truncated |= cut1 || cut2 || c.truncated;
         }
     }
 
-    fn finish(
-        mut self,
-        st: &AppState,
-        status: u16,
-        error: Option<String>,
-        usage: (Option<i64>, Option<i64>),
-    ) {
-        self.log.status = i64::from(status);
-        self.log.error = error.map(|e| e.chars().take(500).collect());
-        self.log.latency_ms = Some(self.started.elapsed().as_millis() as i64);
-        (self.log.prompt_tokens, self.log.completion_tokens) = usage;
-        let pool = st.pool.clone();
-        let key_id = self.log.key_id;
-        tokio::spawn(async move {
-            match db::insert_log(&pool, &self.log).await {
-                Ok(id) => {
-                    if let Some(body) = &self.body
-                        && let Err(e) = db::insert_body(&pool, id, body).await
-                    {
-                        warn!("could not store the request body: {e}");
-                    }
-                }
-                Err(e) => warn!("could not write the request log: {e}"),
+    fn finish(mut self, outcome: Outcome) {
+        self.record(outcome);
+    }
+
+    fn record(&mut self, o: Outcome) {
+        if std::mem::replace(&mut self.done, true) {
+            return;
+        }
+        let mut log = std::mem::take(&mut self.log);
+        log.status = i64::from(o.status);
+        log.error = o.error.map(|e| e.chars().take(500).collect());
+        log.latency_ms = Some(self.started.elapsed().as_millis() as i64);
+        // What counts towards the key's limits: a request that was forwarded and did not fail
+        // upstream. One the client abandoned after that counts too (the upstream worked on it).
+        log.counted = self.forwarded && (o.status < 400 || o.status == CLIENT_CLOSED);
+        let (mut prompt, mut completion) = o.usage;
+        if log.counted {
+            // no usage from the upstream (client gone before the last chunk, or an upstream
+            // that does not send it): charge the estimate rather than nothing
+            if prompt.is_none() {
+                prompt = Some(self.est_prompt);
+                log.usage_estimated = true;
             }
-            if let Some(id) = key_id {
-                let _ = db::touch_key(&pool, id, crate::now()).await;
+            if completion.is_none() && log.endpoint != "embeddings" {
+                completion = Some(estimate_tokens(o.out_bytes));
+                log.usage_estimated = true;
+            }
+        }
+        (log.prompt_tokens, log.completion_tokens) = (prompt, completion);
+        let body = self.body.take();
+        let reservation = self.reservation.take();
+        let st = self.st.clone();
+        // dropped outside a runtime only when the process is going down
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
+            let write = async {
+                match db::insert_log(&st.pool, &log).await {
+                    Ok(id) => {
+                        if let Some(body) = &body
+                            && let Err(e) = db::insert_body(&st.pool, id, body).await
+                        {
+                            warn!("could not store the request body: {e}");
+                        }
+                    }
+                    Err(e) => warn!("could not write the request log: {e}"),
+                }
+            };
+            match reservation {
+                Some(r) => st.ledger.settle(r, write).await,
+                None => write.await,
+            }
+            if let Some(id) = log.key_id {
+                let _ = db::touch_key(&st.pool, id, crate::now()).await;
             }
         });
     }
 }
 
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        self.record(Outcome::failed(CLIENT_CLOSED, CLIENT_GONE));
+    }
+}
+
+fn bad_request(message: &str) -> Response {
+    oai_error(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+}
+
+/// Asks the upstream for usage in the last chunk of a stream (for the log and the key's
+/// limits), whatever the client put in `stream_options`.
+fn include_usage(req: &mut Value) -> Result<(), &'static str> {
+    let Some(obj) = req.as_object_mut() else {
+        return Err("body must be a JSON object");
+    };
+    match obj.get_mut("stream_options") {
+        Some(Value::Object(o)) => {
+            o.insert("include_usage".into(), json!(true));
+        }
+        None | Some(Value::Null) => {
+            obj.insert("stream_options".into(), json!({ "include_usage": true }));
+        }
+        Some(_) => return Err("stream_options must be an object"),
+    }
+    Ok(())
+}
+
+/// Sends a piece of the answer to the client; false when the client is gone or did not
+/// take it within `timeout` (it stopped reading).
+async fn send_client(
+    tx: &mpsc::Sender<Result<Bytes, Infallible>>,
+    bytes: Bytes,
+    timeout: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, tx.send(Ok(bytes))).await,
+        Ok(Ok(()))
+    )
+}
+
+enum WaitError {
+    Timeout,
+    ClientGone,
+}
+
+/// Waits in the queue for a streaming request, telling the client its place and keeping the
+/// connection alive. When the client goes away the wait ends and the ticket is dropped, which
+/// frees its place in the queue.
+async fn wait_streaming(
+    ticket: Ticket,
+    queue_timeout: Duration,
+    tx: &mpsc::Sender<Result<Bytes, Infallible>>,
+    send_timeout: Duration,
+) -> Result<Lease, WaitError> {
+    let pos = ticket.position();
+    if !send_client(tx, Bytes::from(format!(": queued position={pos}\n\n")), send_timeout).await {
+        return Err(WaitError::ClientGone);
+    }
+    let every = Duration::from_secs(5);
+    let mut notes = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    let wait = ticket.wait(queue_timeout);
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            r = &mut wait => return r.map_err(|_| WaitError::Timeout),
+            _ = tx.closed() => return Err(WaitError::ClientGone),
+            _ = notes.tick() => {
+                // keep the connection alive; clients ignore SSE comments
+                let note = Bytes::from_static(b": waiting for a free slot\n\n");
+                if !send_client(tx, note, send_timeout).await {
+                    return Err(WaitError::ClientGone);
+                }
+            }
+        }
+    }
+}
+
 async fn proxy(
     State(st): State<AppState>,
+    ApiKey(key): ApiKey,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
     endpoint: &'static str,
 ) -> Response {
     let started = Instant::now();
-    let key = match authenticate(&st, &headers).await {
-        Ok(k) => k,
-        Err(r) => return r,
+    let body = match body {
+        Ok(b) => b,
+        Err(e) => return oai_error(e.status(), "invalid_request_error", &e.body_text()),
     };
     let mut req: Value = match serde_json::from_slice(&body) {
         Ok(v @ Value::Object(_)) => v,
-        _ => {
-            return oai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "body must be a JSON object",
-            );
-        }
+        _ => return bad_request("body must be a JSON object"),
     };
+    drop(body);
     let full = req["model"].as_str().unwrap_or("").to_string();
     let (entry_up, model) = match resolve(&st, &full) {
         Some(x) => x,
@@ -268,7 +397,7 @@ async fn proxy(
             );
         }
     };
-    let upstream = &entry_up.up;
+    let upstream = entry_up.up.clone();
     let qualified = format!("{}/{model}", upstream.name);
     if !key.allows(&qualified) {
         return oai_error(
@@ -277,14 +406,10 @@ async fn proxy(
             &format!("this key may not use {qualified}"),
         );
     }
-    if let Err(r) = check_limits(&st, &key).await {
-        return r;
-    }
     req["model"] = Value::String(model.clone());
     let stream = req["stream"].as_bool().unwrap_or(false) && endpoint != "embeddings";
-    if stream {
-        // usage in the final chunk, for the log and the key's limits
-        req["stream_options"]["include_usage"] = json!(true);
+    if stream && let Err(e) = include_usage(&mut req) {
+        return bad_request(e);
     }
     let session_label = headers
         .get("x-session-id")
@@ -298,7 +423,45 @@ async fn proxy(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "default".into());
     let session = format!("{}:{}", key.name, session_label);
-    let ctx = Ctx {
+    let body = serde_json::to_vec(&req).unwrap_or_default();
+
+    // limits: admitted and reserved in one step, so parallel requests cannot all pass
+    let est_prompt = estimate_tokens(body.len());
+    let max_output = req
+        .get("max_completion_tokens")
+        .or_else(|| req.get("max_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, MAX_RESERVED_OUTPUT);
+    let reservation = match st
+        .ledger
+        .admit(&st.pool, &key, est_prompt + max_output, crate::now_ms())
+        .await
+    {
+        Ok(r) => r,
+        Err(Refused::Limit {
+            limit,
+            kind,
+            window,
+        }) => {
+            return oai_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                &format!("usage limit reached for this key: {limit} {kind} per {window}"),
+            );
+        }
+        Err(Refused::Database(e)) => {
+            warn!("could not read the key's usage: {e}");
+            return oai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "database error",
+            );
+        }
+    };
+    // from here on the request is logged, however it ends
+    let mut ctx = Ctx {
+        st: st.clone(),
         log: NewLog {
             key_id: Some(key.id),
             upstream: upstream.name.clone(),
@@ -312,9 +475,11 @@ async fn proxy(
         },
         started,
         body: None,
-        max_bytes: st.cfg.body_max_bytes,
+        reservation: Some(reservation),
+        est_prompt,
+        forwarded: false,
+        done: false,
     };
-    let mut ctx = ctx;
     if key.log_bodies {
         let pretty = serde_json::to_string_pretty(&req).unwrap_or_default();
         let (request, truncated) = cap(&pretty, st.cfg.body_max_bytes);
@@ -324,12 +489,12 @@ async fn proxy(
             ..Default::default()
         });
     }
+    drop(req);
 
-    let slots = entry_up.slots.clone();
-    let entry = match slots.enter(&session, Some(key.id)) {
+    let entry = match entry_up.slots.enter(&session, Some(key.id)) {
         Ok(e) => e,
-        Err(QueueError::Full | QueueError::Timeout) => {
-            ctx.finish(&st, 429, Some("queue full".into()), (None, None));
+        Err(_) => {
+            ctx.finish(Outcome::failed(429, "queue full"));
             return oai_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -337,51 +502,36 @@ async fn proxy(
             );
         }
     };
-    let upstream = upstream.clone();
-    let body = serde_json::to_vec(&req).unwrap_or_default();
     let queue_timeout = Duration::from_secs(upstream.queue_timeout_secs);
+    let send_timeout = Duration::from_secs(st.cfg.client_write_timeout_secs);
 
     if stream {
         // answer at once with an event stream: queue notes first, then the upstream's stream
         let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
-        let st2 = st.clone();
         tokio::spawn(async move {
             let mut ctx = ctx;
             let lease = match entry {
                 Entry::Ready(l) => l,
                 Entry::Queued(ticket) => {
                     let waited = Instant::now();
-                    let mut notes = tokio::time::interval(Duration::from_secs(5));
-                    let pos = ticket.position();
-                    let _ = tx
-                        .send(Ok(Bytes::from(format!(": queued position={pos}\n\n"))))
-                        .await;
-                    let wait = ticket_wait(ticket, queue_timeout);
-                    tokio::pin!(wait);
-                    let lease = loop {
-                        tokio::select! {
-                            r = &mut wait => break r,
-                            _ = notes.tick() => {
-                                // keep the connection alive; clients ignore SSE comments
-                                if tx.send(Ok(Bytes::from_static(b": waiting for a free slot\n\n"))).await.is_err() {
-                                    break Err(QueueError::Timeout); // client gone
-                                }
-                            }
-                        }
-                    };
+                    let r = wait_streaming(ticket, queue_timeout, &tx, send_timeout).await;
                     ctx.log.queued_ms = waited.elapsed().as_millis() as i64;
-                    match lease {
+                    match r {
                         Ok(l) => l,
-                        Err(_) => {
+                        Err(WaitError::Timeout) => {
                             let msg = "timed out waiting for a free slot";
-                            let _ = tx.send(Ok(sse_error(msg))).await;
-                            ctx.finish(&st2, 429, Some(msg.into()), (None, None));
+                            let _ = send_client(&tx, sse_error(msg), send_timeout).await;
+                            ctx.finish(Outcome::failed(429, msg));
+                            return;
+                        }
+                        Err(WaitError::ClientGone) => {
+                            ctx.finish(Outcome::failed(CLIENT_CLOSED, "client disconnected while queued"));
                             return;
                         }
                     }
                 }
             };
-            stream_upstream(st2, upstream, endpoint, body, lease, ctx, tx).await;
+            stream_upstream(upstream, endpoint, body, lease, ctx, tx, send_timeout).await;
         });
         return Response::builder()
             .status(StatusCode::OK)
@@ -398,17 +548,19 @@ async fn proxy(
             });
     }
 
-    // not streaming: wait, call, return the upstream's answer as is
+    // Not streaming: wait, call, return the upstream's answer as is. When the client goes
+    // away this future is dropped: the ticket leaves the queue, the lease ends, the upstream
+    // request is cancelled and `ctx` writes the log row.
     let lease = match entry {
         Entry::Ready(l) => l,
         Entry::Queued(ticket) => {
             let waited = Instant::now();
-            let r = ticket_wait(ticket, queue_timeout).await;
+            let r = ticket.wait(queue_timeout).await;
             ctx.log.queued_ms = waited.elapsed().as_millis() as i64;
             match r {
                 Ok(l) => l,
                 Err(_) => {
-                    ctx.finish(&st, 429, Some("queue timeout".into()), (None, None));
+                    ctx.finish(Outcome::failed(429, "queue timeout"));
                     return oai_error(
                         StatusCode::TOO_MANY_REQUESTS,
                         "rate_limit_error",
@@ -418,31 +570,27 @@ async fn proxy(
             }
         }
     };
+    ctx.forwarded = true;
     let resp = match send(&st, &upstream, endpoint, body).await {
         Ok(r) => r,
         Err(e) => {
             drop(lease);
-            ctx.finish(&st, 502, Some(e.clone()), (None, None));
+            ctx.finish(Outcome::failed(502, e.clone()));
             return oai_error(StatusCode::BAD_GATEWAY, "upstream_error", &e);
         }
     };
     let status = resp.status();
     let ctype = resp.headers().get(header::CONTENT_TYPE).cloned();
-    let bytes = match resp.bytes().await {
+    let bytes = match read_limited(resp, st.cfg.response_max_bytes).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(e) => {
             drop(lease);
-            ctx.finish(
-                &st,
-                502,
-                Some("upstream response interrupted".into()),
-                (None, None),
-            );
-            return oai_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream_error",
-                "upstream response interrupted",
-            );
+            let msg = match e {
+                BodyError::TooLarge => "upstream response too large",
+                BodyError::Interrupted => "upstream response interrupted",
+            };
+            ctx.finish(Outcome::failed(502, msg));
+            return oai_error(StatusCode::BAD_GATEWAY, "upstream_error", msg);
         }
     };
     drop(lease);
@@ -452,10 +600,18 @@ async fn proxy(
         parsed["usage"]["completion_tokens"].as_i64(),
     );
     let error = (!status.is_success()).then(|| error_text(&parsed, &bytes));
+    let mut out_bytes = 0;
     if status.is_success() {
-        ctx.answer(&Collected::from_response(&parsed));
+        let answer = Collected::from_response(&parsed);
+        out_bytes = answer.bytes();
+        ctx.answer(&answer);
     }
-    ctx.finish(&st, status.as_u16(), error, usage);
+    ctx.finish(Outcome {
+        status: status.as_u16(),
+        error,
+        usage,
+        out_bytes,
+    });
     let mut out = Response::builder().status(status.as_u16());
     if let Some(ct) = ctype {
         out = out.header(header::CONTENT_TYPE, ct);
@@ -469,8 +625,26 @@ async fn proxy(
     })
 }
 
-async fn ticket_wait(ticket: crate::slots::Ticket, timeout: Duration) -> Result<Lease, QueueError> {
-    ticket.wait(timeout).await
+enum BodyError {
+    TooLarge,
+    Interrupted,
+}
+
+/// Reads an upstream response body of at most `max` bytes.
+async fn read_limited(resp: reqwest::Response, max: usize) -> Result<Bytes, BodyError> {
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(BodyError::TooLarge);
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| BodyError::Interrupted)?;
+        if buf.len() + chunk.len() > max {
+            return Err(BodyError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.into())
 }
 
 /// "local/model-a" -> (upstream, "model-a"); a bare name works when one upstream serves it.
@@ -519,33 +693,45 @@ async fn send(
     })
 }
 
-/// Streams the upstream's response to the client, reading usage on the way.
+/// Streams the upstream's response to the client, reading usage on the way. Ends as soon as
+/// the client is gone or stops reading, which frees the slot's request and the upstream
+/// connection (and with it the generation).
 async fn stream_upstream(
-    st: AppState,
     upstream: crate::config::Upstream,
     endpoint: &'static str,
     body: Vec<u8>,
     lease: Lease,
-    ctx: Ctx,
+    mut ctx: Ctx,
     tx: mpsc::Sender<Result<Bytes, Infallible>>,
+    send_timeout: Duration,
 ) {
-    let resp = match send(&st, &upstream, endpoint, body).await {
+    let st = ctx.st.clone();
+    ctx.forwarded = true;
+    let resp = tokio::select! {
+        r = send(&st, &upstream, endpoint, body) => r,
+        _ = tx.closed() => {
+            drop(lease);
+            ctx.finish(Outcome::failed(200, CLIENT_GONE));
+            return;
+        }
+    };
+    let resp = match resp {
         Ok(r) => r,
         Err(e) => {
             drop(lease);
-            let _ = tx.send(Ok(sse_error(&e))).await;
-            ctx.finish(&st, 502, Some(e), (None, None));
+            let _ = send_client(&tx, sse_error(&e), send_timeout).await;
+            ctx.finish(Outcome::failed(502, e));
             return;
         }
     };
     let status = resp.status();
     if !status.is_success() {
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = read_limited(resp, MAX_ERROR_BODY).await.unwrap_or_default();
         drop(lease);
         let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let msg = error_text(&parsed, &bytes);
-        let _ = tx.send(Ok(sse_error(&msg))).await;
-        ctx.finish(&st, status.as_u16(), Some(msg), (None, None));
+        let _ = send_client(&tx, sse_error(&msg), send_timeout).await;
+        ctx.finish(Outcome::failed(status.as_u16(), msg));
         return;
     }
     let read_timeout = Duration::from_secs(upstream.read_timeout_secs);
@@ -554,45 +740,51 @@ async fn stream_upstream(
     let mut last = sent;
     let mut body = resp.bytes_stream();
     let mut usage = UsageScanner::default();
-    let mut collected = ctx.body.as_ref().map(|_| Collected::default());
-    let mut error = None;
+    let mut collected = ctx
+        .body
+        .as_ref()
+        .map(|_| Collected::with_limit(st.cfg.body_max_bytes));
+    // an error of the upstream (502) or of the client (the answer so far is charged)
+    let mut upstream_error = None;
+    let mut client_error = None;
     loop {
-        let next = match tokio::time::timeout(read_timeout, body.next()).await {
-            Ok(n) => n,
-            Err(_) => {
-                error = Some("upstream stalled".to_string());
+        let next = tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                client_error = Some(CLIENT_GONE);
                 break;
             }
+            n = tokio::time::timeout(read_timeout, body.next()) => n,
         };
         match next {
-            Some(Ok(chunk)) => {
+            Err(_) => {
+                upstream_error = Some("upstream stalled");
+                break;
+            }
+            Ok(Some(Ok(chunk))) => {
                 let now = Instant::now();
                 if first.is_none() && usage.has_content(&chunk) {
                     first = Some(now);
                 }
                 last = now;
                 usage.push(&chunk, collected.as_mut());
-                if tx.send(Ok(chunk)).await.is_err() {
-                    error = Some("client disconnected".into());
-                    break; // dropping the upstream response cancels the generation
+                if !send_client(&tx, chunk, send_timeout).await {
+                    // dropping the upstream response cancels the generation
+                    client_error = Some(if tx.is_closed() { CLIENT_GONE } else { CLIENT_STALLED });
+                    break;
                 }
             }
-            Some(Err(_)) => {
-                error = Some("upstream stream interrupted".into());
-                let _ = tx.send(Ok(sse_error("upstream stream interrupted"))).await;
+            Ok(Some(Err(_))) => {
+                upstream_error = Some("upstream stream interrupted");
+                let _ = send_client(&tx, sse_error("upstream stream interrupted"), send_timeout).await;
                 break;
             }
-            None => break,
+            Ok(None) => break,
         }
     }
     drop(body);
     drop(lease);
-    let status = if error.as_deref().is_some_and(|e| e != "client disconnected") {
-        502
-    } else {
-        200
-    };
-    let mut ctx = ctx;
+    drop(tx);
     if let Some(c) = &collected {
         ctx.answer(c);
     }
@@ -600,7 +792,12 @@ async fn stream_upstream(
         ctx.log.ttft_ms = Some(f.duration_since(sent).as_millis() as i64);
         ctx.log.gen_ms = Some(last.duration_since(f).as_millis() as i64);
     }
-    ctx.finish(&st, status, error, usage.result());
+    ctx.finish(Outcome {
+        status: if upstream_error.is_some() { 502 } else { 200 },
+        error: upstream_error.or(client_error).map(String::from),
+        usage: usage.result(),
+        out_bytes: usage.out_bytes(),
+    });
 }
 
 fn sse_error(message: &str) -> Bytes {
@@ -618,47 +815,72 @@ fn error_text(parsed: &Value, raw: &[u8]) -> String {
         .unwrap_or_else(|| String::from_utf8_lossy(raw).chars().take(300).collect())
 }
 
-/// Finds the `usage` object in an SSE stream (any chunk; the last one wins).
+/// Reads an upstream event stream as it passes: the `usage` object (any chunk; the last one
+/// wins) and how much answer text went by.
 #[derive(Default)]
 pub struct UsageScanner {
+    /// The line being received; at most [`MAX_SSE_LINE`] bytes.
     buf: Vec<u8>,
+    /// Inside a line that was too long to look into.
+    skipping: bool,
     prompt: Option<i64>,
     completion: Option<i64>,
+    out_bytes: usize,
 }
 
 impl UsageScanner {
-    /// Reads usage from complete lines; with `collect`, also gathers the answer.
+    /// Reads complete lines; with `collect`, also gathers the answer.
     pub fn push(&mut self, chunk: &[u8], mut collect: Option<&mut Collected>) {
-        self.buf.extend_from_slice(chunk);
-        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            let Some(data) = line.strip_prefix(b"data:") else {
-                continue;
-            };
-            if let Some(c) = collect.as_deref_mut()
-                && let Ok(v) = serde_json::from_slice::<Value>(data.trim_ascii())
-            {
-                c.push_chunk(&v);
-            }
-            // cheap pre-check before parsing JSON
-            if !data.windows(7).any(|w| w == b"\"usage\"") {
+        for piece in chunk.split_inclusive(|b| *b == b'\n') {
+            let complete = piece.ends_with(b"\n");
+            if self.skipping {
+                self.skipping = !complete;
                 continue;
             }
-            if let Ok(v) = serde_json::from_slice::<Value>(data.trim_ascii())
-                && let (Some(p), Some(c)) = (
-                    v["usage"]["prompt_tokens"].as_i64(),
-                    v["usage"]["completion_tokens"].as_i64(),
-                )
-            {
-                self.prompt = Some(p);
-                self.completion = Some(c);
+            if self.buf.len() + piece.len() > MAX_SSE_LINE {
+                self.buf.clear();
+                self.skipping = !complete;
+                continue;
             }
+            self.buf.extend_from_slice(piece);
+            if complete {
+                let line = std::mem::take(&mut self.buf);
+                self.line(&line, collect.as_deref_mut());
+                self.buf = line;
+                self.buf.clear();
+            }
+        }
+    }
+
+    fn line(&mut self, line: &[u8], collect: Option<&mut Collected>) {
+        let Some(data) = line.strip_prefix(b"data:") else {
+            return;
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(data.trim_ascii()) else {
+            return; // "[DONE]" and anything that is not a chunk
+        };
+        self.out_bytes += chunk_output_bytes(&v);
+        if let Some(c) = collect {
+            c.push_chunk(&v);
+        }
+        if let (Some(p), Some(c)) = (
+            v["usage"]["prompt_tokens"].as_i64(),
+            v["usage"]["completion_tokens"].as_i64(),
+        ) {
+            self.prompt = Some(p);
+            self.completion = Some(c);
         }
     }
 
     pub fn result(&self) -> (Option<i64>, Option<i64>) {
         (self.prompt, self.completion)
     }
+
+    /// Bytes of answer text (content, reasoning, tool calls) in the chunks so far.
+    pub fn out_bytes(&self) -> usize {
+        self.out_bytes
+    }
+
     /// Whether a chunk carries generated output (text, reasoning or a tool call), so the
     /// speed clock starts at the first token and not at an empty role-only chunk.
     pub fn has_content(&self, chunk: &[u8]) -> bool {
@@ -682,15 +904,79 @@ impl UsageScanner {
     }
 }
 
-/// The answer of a response: text, reasoning and tool calls (streamed or not).
-#[derive(Debug, Default, Clone)]
+/// Bytes of generated text in one streamed chunk (all choices).
+fn chunk_output_bytes(v: &Value) -> usize {
+    let len = |v: &Value| v.as_str().map_or(0, str::len);
+    v["choices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|choice| {
+            let delta = &choice["delta"];
+            let tools: usize = delta["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|tc| len(&tc["function"]["name"]) + len(&tc["function"]["arguments"]))
+                .sum();
+            len(&delta["content"])
+                + len(&choice["text"])
+                + len(&delta["reasoning_content"])
+                + len(&delta["reasoning"])
+                + tools
+        })
+        .sum()
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// The answer of a response: text, reasoning and tool calls (streamed or not), for the
+/// stored body. What an upstream streams is kept up to a limit only.
+#[derive(Debug, Clone)]
 pub struct Collected {
     pub text: String,
     pub reasoning: String,
-    pub tool_calls: Vec<Value>,
+    pub tool_calls: Vec<ToolCall>,
+    /// Most bytes kept of the text, of the reasoning, and of all tool call arguments together.
+    limit: usize,
+    tool_bytes: usize,
+    /// Something was left out because of the limit.
+    pub truncated: bool,
+}
+
+impl Default for Collected {
+    fn default() -> Self {
+        Self::with_limit(usize::MAX)
+    }
 }
 
 impl Collected {
+    pub fn with_limit(limit: usize) -> Self {
+        Collected {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            limit,
+            tool_bytes: 0,
+            truncated: false,
+        }
+    }
+
+    /// Bytes of answer text in it.
+    fn bytes(&self) -> usize {
+        self.text.len()
+            + self.reasoning.len()
+            + self
+                .tool_calls
+                .iter()
+                .map(|t| t.name.len() + t.arguments.len())
+                .sum::<usize>()
+    }
+
     /// One streamed chunk (chat `delta` or completions `text`).
     fn push_chunk(&mut self, v: &Value) {
         let Some(choice) = v["choices"].get(0) else {
@@ -701,13 +987,13 @@ impl Collected {
             .as_str()
             .or_else(|| choice["text"].as_str())
         {
-            self.text.push_str(t);
+            self.truncated |= append(&mut self.text, t, self.limit);
         }
         if let Some(r) = delta["reasoning_content"]
             .as_str()
             .or_else(|| delta["reasoning"].as_str())
         {
-            self.reasoning.push_str(r);
+            self.truncated |= append(&mut self.reasoning, r, self.limit);
         }
         for (pos, tc) in delta["tool_calls"]
             .as_array()
@@ -715,17 +1001,27 @@ impl Collected {
             .flatten()
             .enumerate()
         {
-            let i = tc["index"].as_u64().map_or(pos, |i| i as usize);
-            while self.tool_calls.len() <= i {
-                self.tool_calls.push(json!({ "name": "", "arguments": "" }));
+            // the index comes from the upstream: never grow further than a sane answer has
+            let i = tc["index"]
+                .as_u64()
+                .map_or(pos, |i| usize::try_from(i).unwrap_or(usize::MAX));
+            if i >= MAX_TOOL_CALLS {
+                self.truncated = true;
+                continue;
+            }
+            if self.tool_calls.len() <= i {
+                self.tool_calls.resize_with(i + 1, ToolCall::default);
             }
             let slot = &mut self.tool_calls[i];
             if let Some(n) = tc["function"]["name"].as_str().filter(|n| !n.is_empty()) {
-                slot["name"] = json!(n);
+                slot.name = cap(n, 256).0;
             }
             if let Some(a) = tc["function"]["arguments"].as_str() {
-                let joined = format!("{}{a}", slot["arguments"].as_str().unwrap_or(""));
-                slot["arguments"] = json!(joined);
+                let room = self.limit.saturating_sub(self.tool_bytes);
+                let (part, cut) = cap(a, room);
+                self.tool_bytes += part.len();
+                slot.arguments.push_str(&part);
+                self.truncated |= cut;
             }
         }
     }
@@ -734,6 +1030,11 @@ impl Collected {
     fn from_response(v: &Value) -> Self {
         let choice = &v["choices"][0];
         let msg = &choice["message"];
+        let text = |v: &Value| match v {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
         Collected {
             text: msg["content"].as_str().or_else(|| choice["text"].as_str()).unwrap_or("").to_string(),
             reasoning: msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str()).unwrap_or("").to_string(),
@@ -741,10 +1042,23 @@ impl Collected {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|tc| json!({ "name": tc["function"]["name"], "arguments": tc["function"]["arguments"] }))
+                .take(MAX_TOOL_CALLS)
+                .map(|tc| ToolCall { name: text(&tc["function"]["name"]), arguments: text(&tc["function"]["arguments"]) })
                 .collect(),
+            ..Collected::default()
         }
     }
+}
+
+/// Appends as much of `s` as fits under `limit` bytes; true when something was left out.
+fn append(dst: &mut String, s: &str, limit: usize) -> bool {
+    let room = limit.saturating_sub(dst.len());
+    if s.len() <= room {
+        dst.push_str(s);
+        return false;
+    }
+    dst.push_str(&cap(s, room).0);
+    true
 }
 
 /// Cuts text to at most `max` bytes (on a character boundary).
@@ -789,14 +1103,69 @@ mod tests {
             u.push(piece, Some(&mut c));
         }
         assert_eq!((c.text.as_str(), c.reasoning.as_str()), ("Hello", "think "));
-        assert_eq!(c.tool_calls[0]["name"], "web_search");
-        assert_eq!(c.tool_calls[0]["arguments"], "{\"q\":\"x\"}");
+        assert_eq!(c.tool_calls[0].name, "web_search");
+        assert_eq!(c.tool_calls[0].arguments, "{\"q\":\"x\"}");
+        assert_eq!(
+            serde_json::to_string(&c.tool_calls).unwrap(),
+            r#"[{"name":"web_search","arguments":"{\"q\":\"x\"}"}]"#
+        );
+        assert_eq!(u.out_bytes(), "think Hello".len() + "web_search".len() + "{\"q\":\"x\"}".len());
         assert_eq!(cap("çok uzun", 3), ("ço".to_string(), true)); // "ç" is 2 bytes
         assert_eq!(
             cap("çok", 1),
             (String::new(), true),
             "never splits a character"
         );
+    }
+
+    #[test]
+    fn upstream_data_cannot_grow_the_buffers() {
+        // a tool call index from the upstream does not decide how much is allocated
+        let mut c = Collected::with_limit(100);
+        let chunk = |i: u64, args: &str| {
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": i, "function": { "name": "f", "arguments": args } }] } }] })
+        };
+        c.push_chunk(&chunk(4_000_000_000, "{}"));
+        c.push_chunk(&chunk(u64::MAX, "{}"));
+        assert!(c.tool_calls.is_empty() && c.truncated);
+        c.push_chunk(&chunk(MAX_TOOL_CALLS as u64 - 1, "{}"));
+        assert_eq!(c.tool_calls.len(), MAX_TOOL_CALLS);
+        // text, reasoning and tool arguments stop at the limit
+        let mut c = Collected::with_limit(10);
+        for _ in 0..100 {
+            c.push_chunk(&json!({ "choices": [{ "delta": { "content": "abcdef", "reasoning": "çç" } }] }));
+            c.push_chunk(&chunk(0, "0123456"));
+        }
+        assert_eq!((c.text.as_str(), c.reasoning.as_str()), ("abcdefabcd", "ççççç"));
+        assert_eq!(c.tool_calls[0].arguments, "0123456012");
+        assert!(c.truncated);
+
+        // a line without an end is not kept; the stream is still read afterwards
+        let mut u = UsageScanner::default();
+        for _ in 0..40 {
+            u.push(&[b'x'; 100_000], None);
+            assert!(u.buf.len() <= MAX_SSE_LINE);
+        }
+        u.push(b"tail\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n", None);
+        u.push(b"data: {\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n", None);
+        assert_eq!((u.result(), u.out_bytes()), ((Some(5), Some(1)), 2));
+        assert!(u.buf.is_empty());
+    }
+
+    #[test]
+    fn asks_for_usage_whatever_the_client_sent() {
+        let mut absent = json!({ "stream": true });
+        include_usage(&mut absent).unwrap();
+        assert_eq!(absent["stream_options"], json!({ "include_usage": true }));
+        let mut null = json!({ "stream_options": null });
+        include_usage(&mut null).unwrap();
+        assert_eq!(null["stream_options"]["include_usage"], true);
+        let mut off = json!({ "stream_options": { "include_usage": false, "x": 1 } });
+        include_usage(&mut off).unwrap();
+        assert_eq!(off["stream_options"], json!({ "include_usage": true, "x": 1 }));
+        for bad in [json!("x"), json!(3), json!([]), json!(false)] {
+            assert!(include_usage(&mut json!({ "stream_options": bad })).is_err());
+        }
     }
 
     #[test]

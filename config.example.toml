@@ -1,13 +1,41 @@
-# kutup-ai-gateway configuration (default /etc/kutup-ai-gateway/config.toml).
+# kutup-ai-gateway configuration.
+# Path: the first command-line argument, else $KUTUP_AI_GATEWAY_CONFIG,
+# else /etc/kutup-ai-gateway/config.toml. Unknown keys are an error.
+# Every key is described in the README ("Configuration"); the values below are the
+# defaults unless a comment says otherwise. Commented-out keys are optional.
 
 listen = "0.0.0.0:8095"                          # default 127.0.0.1:8095
 db = "/var/lib/kutup-ai-gateway/kutup-ai-gateway.db"
-static_dir = "/usr/local/share/kutup-ai-gateway/web"   # built admin UI; omit to serve only the APIs
-allowed_origins = ["https://llm.example.com"]    # admin UI origin(s)
-cookie_secure = true
-session_days = 30
-log_retention_days = 90
-# secret_key_file = "/var/lib/kutup-ai-gateway/secret.key"   # encrypts endpoint keys added in the UI
+static_dir = "/usr/local/share/kutup-ai-gateway/web"   # built admin UI; default: none (APIs only)
+allowed_origins = ["https://llm.example.com"]    # required: the admin UI's origin(s); the first is the public URL
+cookie_secure = true                             # false only for plain http during development
+session_days = 30                                # an admin session ends after this long without use
+oidc_session_hours = 24                          # a session started with [oidc] sign-in ends after this, used or not
+# trusted_proxies = ["127.0.0.1", "10.0.0.0/24"]   # reverse proxies whose X-Forwarded-For is believed; default: none
+
+log_retention_days = 90                          # request log rows are deleted after this (daily totals stay)
+body_retention_days = 30                         # stored prompts/responses are deleted after this
+body_max_bytes = 1000000                         # stored bytes per prompt and per response; longer is cut
+# secret_key_file = "/var/lib/kutup-ai-gateway/secret.key"   # encrypts endpoint keys added in the UI; default: secret.key next to db
+
+client_write_timeout_secs = 120                  # a streaming client that reads nothing for this long is disconnected
+response_max_bytes = 67108864                    # largest non-streamed upstream response passed on (64 MiB)
+header_read_timeout_secs = 180                   # time to send request headers; also closes idle keep-alive connections
+body_read_timeout_secs = 60                      # a request body may not stall longer than this
+max_connections = 512                            # connections served at once
+
+# Sign-in through an OpenID Connect provider (kutup-home-accounts, or any provider that
+# signs ID tokens with ES256). Redirect URI to register there:
+#   <first allowed origin>/auth/kutup/callback
+# [oidc]
+# issuer = "https://accounts.example.com"
+# client_id = "ai-gateway"
+# client_secret_file = "/etc/kutup-ai-gateway/oidc-client-secret"
+# label = "Kutup Home"                           # text on the sign-in button
+# password_login = true                          # false: only the provider's sign-in
+# auto_create = true                             # create a local admin-UI user on first sign-in
+# admin_group = "admins"                         # members are admins here (checked at every sign-in)
+# allowed_groups = []                            # only members may sign in; empty = everyone
 
 # Endpoints can also be added in the admin UI (Models); these stay read-only there.
 
@@ -18,7 +46,7 @@ base_url = "http://10.0.0.71:8080/v1"            # OpenAI-compatible, ending in 
 # api_key_env = "LOCAL_API_KEY"                  # if the server needs a key
 max_sessions = 3                                 # sessions served at once; others queue
 session_idle_secs = 600                          # a session keeps its slot until idle this long
-queue_max = 50
-queue_timeout_secs = 600
-read_timeout_secs = 600
+queue_max = 50                                   # requests waiting for a slot; more are refused (429)
+queue_timeout_secs = 600                         # longest wait in the queue
+read_timeout_secs = 600                          # an upstream that sends nothing for this long fails the request
 # context_lengths = { "model-a" = 262144 }       # only if the server does not report max_model_len
