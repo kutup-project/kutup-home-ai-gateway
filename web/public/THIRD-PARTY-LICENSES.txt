@@ -510,7 +510,7 @@ Apache License 2.0 (Apache-2.0)
 ==============================================================================
 
 Used by:
-  - rpassword 7.5.4 (https://github.com/conradkleinespel/rpassword)
+  - rpassword 7.5.5 (https://github.com/conradkleinespel/rpassword)
   - rtoolbox 0.0.6 (https://github.com/conradkleinespel/rtoolbox)
   - ryu 1.0.23 (https://github.com/dtolnay/ryu)
   - sync_wrapper 1.0.2 (https://github.com/Actyx/sync_wrapper)
@@ -671,7 +671,7 @@ Community Data License Agreement Permissive 2.0 (CDLA-Permissive-2.0)
 ==============================================================================
 
 Used by:
-  - webpki-roots 1.0.11 (https://github.com/rustls/webpki-roots)
+  - webpki-roots 1.0.12 (https://github.com/rustls/webpki-roots)
 
 # Community Data License Agreement - Permissive - Version 2.0
 
@@ -1485,7 +1485,7 @@ ISC License (ISC)
 ==============================================================================
 
 Used by:
-  - rustls-webpki 0.103.16 (https://github.com/rustls/webpki)
+  - rustls-webpki 0.103.17 (https://github.com/rustls/webpki)
 
 Except as otherwise noted, this project is licensed under the following
 (ISC-style) terms:
@@ -1565,6 +1565,45 @@ limitations under the License.
 
 Copyright (c) 2016 Alex Crichton
 Copyright (c) 2017 The Tokio Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+==============================================================================
+MIT License (MIT)
+==============================================================================
+
+Used by:
+  - sqlx-core 0.9.1 (https://github.com/launchbadge/sqlx)
+  - sqlx-macros-core 0.9.1 (https://github.com/launchbadge/sqlx)
+  - sqlx-macros 0.9.1 (https://github.com/launchbadge/sqlx)
+  - sqlx-sqlite 0.9.1 (https://github.com/launchbadge/sqlx)
+  - sqlx 0.9.1 (https://github.com/launchbadge/sqlx)
+
+Copyright (C) SQLx Contributors
+Portions of this work Copyright (C) LaunchBadge, LLC
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -1766,7 +1805,7 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - mio 1.2.4 (https://github.com/tokio-rs/mio)
+  - mio 1.2.5 (https://github.com/tokio-rs/mio)
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -1794,7 +1833,7 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - errno 0.3.14 (https://github.com/lambda-fairy/rust-errno)
+  - errno 0.3.15 (https://github.com/lambda-fairy/rust-errno)
 
 Copyright (c) 2014 Chris Wong
 
@@ -1828,7 +1867,7 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - mime 0.3.17 (https://github.com/hyperium/mime)
+  - mime 0.3.18 (https://github.com/hyperium/mime)
 
 Copyright (c) 2014 Sean McArthur
 
@@ -1928,10 +1967,10 @@ MIT License (MIT)
 
 Used by:
   - bitflags 2.13.2 (https://github.com/bitflags/bitflags)
-  - log 0.4.34 (https://github.com/rust-lang/log)
+  - log 0.4.35 (https://github.com/rust-lang/log)
   - num-traits 0.2.19 (https://github.com/rust-num/num-traits)
-  - regex-automata 0.4.18 (https://github.com/rust-lang/regex)
-  - regex-syntax 0.8.11 (https://github.com/rust-lang/regex)
+  - regex-automata 0.4.19 (https://github.com/rust-lang/regex)
+  - regex-syntax 0.8.12 (https://github.com/rust-lang/regex)
 
 Copyright (c) 2014 The Rust Project Developers
 
@@ -1965,9 +2004,9 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - libsqlite3-sys 0.30.1 (https://github.com/rusqlite/rusqlite)
+  - libsqlite3-sys 0.40.0 (https://github.com/rusqlite/rusqlite)
 
-Copyright (c) 2014-2021 The rusqlite developers
+Copyright (c) 2014 The rusqlite developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2257,8 +2296,8 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - hashbrown 0.15.5 (https://github.com/rust-lang/hashbrown)
-  - hashbrown 0.17.1 (https://github.com/rust-lang/hashbrown)
+  - hashbrown 0.16.1 (https://github.com/rust-lang/hashbrown)
+  - hashbrown 0.17.2 (https://github.com/rust-lang/hashbrown)
 
 Copyright (c) 2016 Amanieu d'Antras
 
@@ -2833,7 +2872,7 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - bytes 1.12.1 (https://github.com/tokio-rs/bytes)
+  - bytes 1.12.2 (https://github.com/tokio-rs/bytes)
 
 Copyright (c) 2018 Carl Lerche
 
@@ -2867,7 +2906,7 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - smallvec 1.16.4 (https://github.com/servo/rust-smallvec)
+  - smallvec 1.16.6 (https://github.com/smallvec/smallvec)
 
 Copyright (c) 2018 The Servo Project Developers
 
@@ -3167,7 +3206,7 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - zeroize 1.9.1 (https://github.com/RustCrypto/utils)
+  - zeroize 1.9.2 (https://github.com/RustCrypto/utils)
 
 Copyright (c) 2018-2026 The RustCrypto Project Developers
 
@@ -3674,44 +3713,6 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - sqlx-core 0.8.6 (https://github.com/launchbadge/sqlx)
-  - sqlx-macros-core 0.8.6 (https://github.com/launchbadge/sqlx)
-  - sqlx-macros 0.8.6 (https://github.com/launchbadge/sqlx)
-  - sqlx-sqlite 0.8.6 (https://github.com/launchbadge/sqlx)
-  - sqlx 0.8.6 (https://github.com/launchbadge/sqlx)
-
-Copyright (c) 2020 LaunchBadge, LLC
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-==============================================================================
-MIT License (MIT)
-==============================================================================
-
-Used by:
   - password-hash 0.5.0 (https://github.com/RustCrypto/traits/tree/master/password-hash)
   - primeorder 0.14.0 (https://github.com/RustCrypto/elliptic-curves)
 
@@ -4060,7 +4061,7 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - rustls-pki-types 1.15.1 (https://github.com/rustls/pki-types)
+  - rustls-pki-types 1.16.0 (https://github.com/rustls/pki-types)
 
 Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
 
@@ -4426,7 +4427,8 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - utf8_iter 1.0.4 (https://github.com/hsivonen/utf8_iter)
+  - utf8_iter 1.1.0 (https://github.com/hsivonen/utf8_iter)
+  - utf_types 1.0.0 (https://github.com/hsivonen/utf_types)
 
 Copyright Mozilla Foundation
 
@@ -4708,7 +4710,7 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - flume 0.11.1 (https://github.com/zesterer/flume)
+  - flume 0.12.0 (https://github.com/zesterer/flume)
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -4744,11 +4746,11 @@ Used by:
   - displaydoc 0.2.7 (https://github.com/yaahc/displaydoc)
   - event-listener 5.4.2 (https://github.com/smol-rs/event-listener)
   - group 0.14.0 (https://github.com/zkcrypto/group)
-  - itoa 1.0.18 (https://github.com/dtolnay/itoa)
+  - itoa 1.0.19 (https://github.com/dtolnay/itoa)
   - lazy_static 1.5.1 (https://github.com/rust-lang-nursery/lazy-static.rs)
   - once_cell 1.21.4 (https://github.com/matklad/once_cell)
   - parking 2.2.1 (https://github.com/smol-rs/parking)
-  - pin-project-lite 0.2.17 (https://github.com/taiki-e/pin-project-lite)
+  - pin-project-lite 0.2.18 (https://github.com/taiki-e/pin-project-lite)
   - proc-macro2 1.0.107 (https://github.com/dtolnay/proc-macro2)
   - quote 1.0.47 (https://github.com/dtolnay/quote)
   - serde 1.0.229 (https://github.com/serde-rs/serde)
@@ -4757,7 +4759,7 @@ Used by:
   - serde_json 1.0.154 (https://github.com/serde-rs/json)
   - serde_path_to_error 0.1.20 (https://github.com/dtolnay/path-to-error)
   - syn 2.0.119 (https://github.com/dtolnay/syn)
-  - syn 3.0.9 (https://github.com/dtolnay/syn)
+  - syn 3.0.10 (https://github.com/dtolnay/syn)
   - thiserror-impl 2.0.21 (https://github.com/dtolnay/thiserror)
   - thiserror 2.0.21 (https://github.com/dtolnay/thiserror)
   - unicode-ident 1.0.27 (https://github.com/dtolnay/unicode-ident)
@@ -5189,7 +5191,7 @@ MIT License (MIT)
 ==============================================================================
 
 Used by:
-  - hashlink 0.10.0 (https://github.com/kyren/hashlink)
+  - hashlink 0.11.1 (https://github.com/djc/hashlink)
 
 This work is derived in part from the `linked-hash-map` crate, Copyright (c)
 2015 The Rust Project Developers
@@ -5343,7 +5345,7 @@ zlib License (Zlib)
 ==============================================================================
 
 Used by:
-  - foldhash 0.1.5 (https://github.com/orlp/foldhash)
+  - foldhash 0.2.0 (https://github.com/orlp/foldhash)
 
 Copyright (c) 2024 Orson Peters
 

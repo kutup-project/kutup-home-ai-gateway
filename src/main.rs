@@ -17,6 +17,8 @@
 mod api;
 mod auth;
 mod client_ip;
+#[cfg(test)]
+mod compat_tests;
 mod config;
 mod crypto;
 mod db;

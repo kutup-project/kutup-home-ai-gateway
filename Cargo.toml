@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "OpenAI-compatible LLM gateway: virtual keys, session slots with a fair queue, usage log, admin UI"
 license = "AGPL-3.0-only"
-rust-version = "1.88"
+rust-version = "1.94"
 publish = false
 
 [dependencies]
@@ -20,7 +20,7 @@ rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs"] }
 tokio-stream = "0.1"
 toml = "0.8"

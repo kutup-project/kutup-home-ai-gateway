@@ -304,28 +304,28 @@ impl VirtualKey {
     }
 }
 
-const KEY_COLS: &str = "id, name, key_prefix, enabled, allowed_models, hour_tokens, day_tokens, week_tokens, month_tokens, \
-     hour_requests, day_requests, week_requests, month_requests, note, created_at, last_used_at, log_bodies, expires_at";
+macro_rules! key_cols {
+    () => {
+        "id, name, key_prefix, enabled, allowed_models, hour_tokens, day_tokens, week_tokens, month_tokens, \
+     hour_requests, day_requests, week_requests, month_requests, note, created_at, last_used_at, log_bodies, expires_at"
+    };
+}
 
 pub async fn list_keys(pool: &SqlitePool) -> sqlx::Result<Vec<VirtualKey>> {
-    sqlx::query_as(&format!(
-        "SELECT {KEY_COLS} FROM virtual_keys ORDER BY name"
-    ))
+    sqlx::query_as(concat!("SELECT ", key_cols!(), " FROM virtual_keys ORDER BY name"))
     .fetch_all(pool)
     .await
 }
 
 pub async fn get_key(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<VirtualKey>> {
-    sqlx::query_as(&format!("SELECT {KEY_COLS} FROM virtual_keys WHERE id = ?"))
+    sqlx::query_as(concat!("SELECT ", key_cols!(), " FROM virtual_keys WHERE id = ?"))
         .bind(id)
         .fetch_optional(pool)
         .await
 }
 
 pub async fn key_by_hash(pool: &SqlitePool, hash: &str) -> sqlx::Result<Option<VirtualKey>> {
-    sqlx::query_as(&format!(
-        "SELECT {KEY_COLS} FROM virtual_keys WHERE key_hash = ?"
-    ))
+    sqlx::query_as(concat!("SELECT ", key_cols!(), " FROM virtual_keys WHERE key_hash = ?"))
     .bind(hash)
     .fetch_optional(pool)
     .await
@@ -815,12 +815,18 @@ pub struct UsageGroup {
     pub avg_ttft_ms: Option<f64>,
 }
 
-const SPEED_COLS: &str =
-    "CAST(SUM(u.gen_tokens) AS REAL) * 1000.0 / NULLIF(SUM(u.gen_ms_sum), 0) AS tokens_per_sec,
-     CAST(SUM(u.ttft_ms_sum) AS REAL) / NULLIF(SUM(u.ttft_count), 0) AS avg_ttft_ms";
+macro_rules! speed_cols {
+    () => {
+        "CAST(SUM(u.gen_tokens) AS REAL) * 1000.0 / NULLIF(SUM(u.gen_ms_sum), 0) AS tokens_per_sec,
+     CAST(SUM(u.ttft_ms_sum) AS REAL) / NULLIF(SUM(u.ttft_count), 0) AS avg_ttft_ms"
+    };
+}
 
-const USAGE_WHERE: &str =
-    "WHERE u.day >= ?1 AND (?2 IS NULL OR u.key_id = ?2) AND (?3 IS NULL OR u.model = ?3)";
+macro_rules! usage_where {
+    () => {
+        "WHERE u.day >= ?1 AND (?2 IS NULL OR u.key_id = ?2) AND (?3 IS NULL OR u.model = ?3)"
+    };
+}
 
 /// Totals for every day from `since` (YYYY-MM-DD) to today, days without traffic as zeros.
 pub async fn usage_days(
@@ -828,14 +834,16 @@ pub async fn usage_days(
     since: &str,
     f: &UsageFilter,
 ) -> sqlx::Result<Vec<DayUsage>> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(concat!(
         "WITH RECURSIVE days(day) AS (
              SELECT ?1 UNION ALL SELECT date(day, '+1 day') FROM days WHERE day < date('now', 'localtime')
          ),
          used AS (
              SELECT u.day, SUM(u.requests) AS requests, SUM(u.errors) AS errors,
                     SUM(u.prompt_tokens) AS prompt_tokens, SUM(u.completion_tokens) AS completion_tokens
-             FROM usage_daily u {USAGE_WHERE} GROUP BY u.day
+             FROM usage_daily u ",
+        usage_where!(),
+        " GROUP BY u.day
          )
          SELECT days.day, COALESCE(used.requests, 0) AS requests, COALESCE(used.errors, 0) AS errors,
                 COALESCE(used.prompt_tokens, 0) AS prompt_tokens, COALESCE(used.completion_tokens, 0) AS completion_tokens
@@ -854,13 +862,14 @@ pub async fn usage_totals(
     since: &str,
     f: &UsageFilter,
 ) -> sqlx::Result<UsageTotals> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(concat!(
         "SELECT COALESCE(SUM(u.requests), 0) AS requests, COALESCE(SUM(u.errors), 0) AS errors,
                 COALESCE(SUM(u.prompt_tokens), 0) AS prompt_tokens,
                 COALESCE(SUM(u.completion_tokens), 0) AS completion_tokens,
                 CAST(SUM(u.latency_ms_sum) AS REAL) / NULLIF(SUM(u.latency_count), 0) AS avg_latency_ms,
                 MIN(u.day) AS first_day
-         FROM usage_daily u {USAGE_WHERE}"
+         FROM usage_daily u ",
+        usage_where!()
     ))
     .bind(since)
     .bind(f.key_id)
@@ -875,10 +884,14 @@ pub async fn usage_per_key(
     since: &str,
     f: &UsageFilter,
 ) -> sqlx::Result<Vec<UsageGroup>> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(concat!(
         "SELECT NULLIF(u.key_id, 0) AS key_id, k.name AS label, SUM(u.requests) AS requests, SUM(u.errors) AS errors,
-                SUM(u.prompt_tokens) AS prompt_tokens, SUM(u.completion_tokens) AS completion_tokens, {SPEED_COLS}
-         FROM usage_daily u LEFT JOIN virtual_keys k ON k.id = u.key_id {USAGE_WHERE}
+                SUM(u.prompt_tokens) AS prompt_tokens, SUM(u.completion_tokens) AS completion_tokens, ",
+        speed_cols!(),
+        "
+         FROM usage_daily u LEFT JOIN virtual_keys k ON k.id = u.key_id ",
+        usage_where!(),
+        "
          GROUP BY u.key_id ORDER BY SUM(u.prompt_tokens + u.completion_tokens) DESC, requests DESC"
     ))
     .bind(since)
@@ -894,10 +907,14 @@ pub async fn usage_per_model(
     since: &str,
     f: &UsageFilter,
 ) -> sqlx::Result<Vec<UsageGroup>> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(concat!(
         "SELECT NULL AS key_id, u.model AS label, SUM(u.requests) AS requests, SUM(u.errors) AS errors,
-                SUM(u.prompt_tokens) AS prompt_tokens, SUM(u.completion_tokens) AS completion_tokens, {SPEED_COLS}
-         FROM usage_daily u {USAGE_WHERE}
+                SUM(u.prompt_tokens) AS prompt_tokens, SUM(u.completion_tokens) AS completion_tokens, ",
+        speed_cols!(),
+        "
+         FROM usage_daily u ",
+        usage_where!(),
+        "
          GROUP BY u.model ORDER BY SUM(u.prompt_tokens + u.completion_tokens) DESC, requests DESC"
     ))
     .bind(since)
@@ -961,21 +978,21 @@ pub struct UpstreamWrite<'a> {
     pub read_timeout_secs: i64,
 }
 
-const UPSTREAM_COLS: &str = "id, name, base_url, api_key_enc, max_sessions, session_idle_secs, \
-     queue_max, queue_timeout_secs, read_timeout_secs";
+macro_rules! upstream_cols {
+    () => {
+        "id, name, base_url, api_key_enc, max_sessions, session_idle_secs, \
+     queue_max, queue_timeout_secs, read_timeout_secs"
+    };
+}
 
 pub async fn list_upstreams(pool: &SqlitePool) -> sqlx::Result<Vec<DbUpstream>> {
-    sqlx::query_as(&format!(
-        "SELECT {UPSTREAM_COLS} FROM upstreams ORDER BY name"
-    ))
+    sqlx::query_as(concat!("SELECT ", upstream_cols!(), " FROM upstreams ORDER BY name"))
     .fetch_all(pool)
     .await
 }
 
 pub async fn get_upstream(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<DbUpstream>> {
-    sqlx::query_as(&format!(
-        "SELECT {UPSTREAM_COLS} FROM upstreams WHERE id = ?"
-    ))
+    sqlx::query_as(concat!("SELECT ", upstream_cols!(), " FROM upstreams WHERE id = ?"))
     .bind(id)
     .fetch_optional(pool)
     .await

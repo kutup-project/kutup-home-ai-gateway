@@ -117,7 +117,7 @@ the upstreams).
 
 - To run: Linux (built and used on x86-64). The musl binary built as described below is
   statically linked and needs nothing else; SQLite is compiled in.
-- To build the gateway: Rust **1.88 or newer** (`rust-version` in `Cargo.toml`) and a C
+- To build the gateway: Rust **1.94 or newer** (`rust-version` in `Cargo.toml`) and a C
   compiler (for the bundled SQLite).
 - To build the admin UI: Node.js **22 or newer** and pnpm (built and tested with pnpm 12;
   `corepack enable` provides it).
