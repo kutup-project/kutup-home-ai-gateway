@@ -1,0 +1,44 @@
+[Unit]
+Description=kutup-ai-gateway LLM gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/kutup-ai-gateway /etc/kutup-ai-gateway/config.toml
+Environment=RUST_LOG=kutup_ai_gateway=info,tower_http=warn
+
+# EnvironmentFile=/etc/kutup-ai-gateway/env   (upstream API keys, if any)
+Restart=on-failure
+RestartSec=5
+
+# runs as a throwaway user; database lives in /var/lib/kutup-ai-gateway
+DynamicUser=yes
+StateDirectory=kutup-ai-gateway
+StateDirectoryMode=0700
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

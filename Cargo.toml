@@ -1,0 +1,37 @@
+[package]
+name = "kutup-ai-gateway"
+version = "0.1.0"
+edition = "2024"
+description = "OpenAI-compatible LLM gateway: virtual keys, session slots with a fair queue, usage log, admin UI"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+url = "2"
+base64 = "0.22"
+p256 = { version = "0.13", features = ["ecdsa"] }
+anyhow = "1"
+argon2 = "0.5"
+rand_core = { version = "0.6", features = ["getrandom"] }
+axum = "0.8"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs"] }
+tokio-stream = "0.1"
+toml = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "set-header", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chacha20poly1305 = "0.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

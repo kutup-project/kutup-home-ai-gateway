@@ -1,0 +1,24 @@
+# kutup-ai-gateway configuration (default /etc/kutup-ai-gateway/config.toml).
+
+listen = "0.0.0.0:8095"                          # default 127.0.0.1:8095
+db = "/var/lib/kutup-ai-gateway/kutup-ai-gateway.db"
+static_dir = "/usr/local/share/kutup-ai-gateway/web"   # built admin UI; omit to serve only the APIs
+allowed_origins = ["https://llm.example.com"]    # admin UI origin(s)
+cookie_secure = true
+session_days = 30
+log_retention_days = 90
+# secret_key_file = "/var/lib/kutup-ai-gateway/secret.key"   # encrypts endpoint keys added in the UI
+
+# Endpoints can also be added in the admin UI (Models); these stay read-only there.
+
+# One block per inference server. Clients use "<name>/<model>" as the model.
+[[upstream]]
+name = "local"
+base_url = "http://10.0.0.71:8080/v1"            # OpenAI-compatible, ending in /v1
+# api_key_env = "LOCAL_API_KEY"                  # if the server needs a key
+max_sessions = 3                                 # sessions served at once; others queue
+session_idle_secs = 600                          # a session keeps its slot until idle this long
+queue_max = 50
+queue_timeout_secs = 600
+read_timeout_secs = 600
+# context_lengths = { "model-a" = 262144 }       # only if the server does not report max_model_len

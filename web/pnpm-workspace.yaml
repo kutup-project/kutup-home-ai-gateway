@@ -1,0 +1,3 @@
+# Patched versions of transitive dependencies (Dependabot / pnpm audit).
+overrides:
+  postcss-selector-parser: '>=6.1.5'

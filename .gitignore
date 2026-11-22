@@ -1,0 +1,8 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+/config.toml
+node_modules/
+/web/dist/
+/target-musl
