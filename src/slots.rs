@@ -6,6 +6,9 @@
 //! - A slot is freed when its session has had no request running for `idle`.
 //! - Other sessions wait in FIFO order; the queue has a maximum length and each waiter
 //!   a timeout. A tick (and every finished request) hands free slots to the queue.
+//! - A request that goes away (its client disconnected, its handler was dropped) leaves the
+//!   queue at once, and gives back a slot it was granted but never used: [`Ticket`] and
+//!   [`Lease`] clean up when dropped.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -28,6 +31,10 @@ struct Held {
     in_flight: u32,
     since: Instant,
     last_active: Instant,
+    /// A request of the session has run with this slot. False only between the moment a
+    /// waiter is granted the slot and the moment it takes it; a slot that is given back
+    /// before that is free at once (there is no warm cache to keep).
+    used: bool,
 }
 
 struct Waiter {
@@ -72,12 +79,15 @@ impl Drop for Lease {
     }
 }
 
-/// A request that is waiting: its place in line, and the wait itself.
+/// A request that is waiting: its place in line, and the wait itself. Dropping it (before
+/// [`Ticket::wait`] returned a lease) leaves the queue and gives back a slot granted meanwhile.
 pub struct Ticket {
     slots: Arc<Slots>,
     ticket: u64,
     session: String,
     rx: oneshot::Receiver<()>,
+    /// The granted slot was turned into a [`Lease`].
+    taken: bool,
 }
 
 impl Ticket {
@@ -93,21 +103,42 @@ impl Ticket {
     /// Waits until a slot is granted or `timeout` passes.
     pub async fn wait(mut self, timeout: Duration) -> Result<Lease, QueueError> {
         match tokio::time::timeout(timeout, &mut self.rx).await {
-            Ok(Ok(())) => Ok(Lease {
-                slots: self.slots.clone(),
-                session: self.session.clone(),
-            }),
-            _ => {
-                let mut st = self.slots.state.lock().unwrap();
-                st.queue.retain(|w| w.ticket != self.ticket);
-                // granted in the same instant the timeout fired: give it back
-                if let Ok(()) = self.rx.try_recv()
-                    && let Some(h) = st.held.get_mut(&self.session)
-                {
-                    h.in_flight = h.in_flight.saturating_sub(1);
+            Ok(Ok(())) => {
+                if let Some(h) = self.slots.state.lock().unwrap().held.get_mut(&self.session) {
+                    h.used = true;
                 }
-                Err(QueueError::Timeout)
+                self.taken = true;
+                Ok(Lease {
+                    slots: self.slots.clone(),
+                    session: self.session.clone(),
+                })
             }
+            // dropping the ticket leaves the queue
+            _ => Err(QueueError::Timeout),
+        }
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if self.taken {
+            return;
+        }
+        let gave_back = {
+            let mut st = self.slots.state.lock().unwrap();
+            st.queue.retain(|w| w.ticket != self.ticket);
+            // granted, but the request went away (or timed out in the same instant)
+            let granted = self.rx.try_recv().is_ok();
+            if granted && let Some(h) = st.held.get_mut(&self.session) {
+                h.in_flight = h.in_flight.saturating_sub(1);
+                if h.in_flight == 0 && !h.used {
+                    st.held.remove(&self.session);
+                }
+            }
+            granted
+        };
+        if gave_back {
+            self.slots.dispatch();
         }
     }
 }
@@ -184,6 +215,7 @@ impl Slots {
         if let Some(h) = st.held.get_mut(session) {
             h.in_flight += 1;
             h.last_active = now;
+            h.used = true;
             return Ok(Entry::Ready(Lease {
                 slots: self.clone(),
                 session: session.into(),
@@ -198,6 +230,7 @@ impl Slots {
                     in_flight: 1,
                     since: now,
                     last_active: now,
+                    used: true,
                 },
             );
             return Ok(Entry::Ready(Lease {
@@ -223,6 +256,7 @@ impl Slots {
             ticket,
             session: session.into(),
             rx,
+            taken: false,
         }))
     }
 
@@ -255,14 +289,16 @@ impl Slots {
                 in_flight: 0,
                 since: now,
                 last_active: now,
+                used: false,
             });
             h.in_flight += 1;
             h.last_active = now;
             if w.tx.send(()).is_err() {
-                // the waiter is gone (client disconnected)
+                // the waiter is gone (a dropped ticket leaves the queue itself; this is the
+                // instant in between)
                 if let Some(h) = st.held.get_mut(&session) {
                     h.in_flight -= 1;
-                    if h.in_flight == 0 && !already {
+                    if h.in_flight == 0 && !h.used {
                         st.held.remove(&session);
                     }
                 }
@@ -427,5 +463,68 @@ mod tests {
             1,
             "x still waits: a keeps the slot while idle"
         );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_waiter_leaves_the_queue() {
+        let s = Slots::new("u", 1, Duration::from_secs(600), 2);
+        let a = ready(s.enter("a", None).unwrap());
+        // two requests wait; their handlers are cancelled (clients disconnected)
+        let b = queued(s.enter("b", None).unwrap());
+        let c = queued(s.enter("c", None).unwrap());
+        assert_eq!(s.enter("d", None).err(), Some(QueueError::Full));
+        let waiting = tokio::spawn(b.wait(Duration::from_secs(600)));
+        tokio::task::yield_now().await;
+        waiting.abort();
+        let _ = waiting.await;
+        drop(c);
+        assert!(s.status().queue.is_empty(), "cancelled waiters do not fill the queue");
+        // so the queue has room again, and the next one gets the slot when it is free
+        let d = queued(s.enter("d", None).unwrap());
+        assert_eq!(d.position(), 1);
+        drop(a);
+        assert!(s.release("a"));
+        let lease = d.wait(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(s.status().held.len(), 1);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn a_slot_granted_to_a_waiter_that_left_goes_to_the_next() {
+        let s = Slots::new("u", 1, Duration::from_secs(600), 10);
+        let a = ready(s.enter("a", None).unwrap());
+        let b = queued(s.enter("b", None).unwrap());
+        let c = queued(s.enter("c", None).unwrap());
+        drop(a);
+        assert!(s.release("a"));
+        // b was granted the slot but goes away before taking it
+        assert!(s.status().held.iter().any(|h| h.session == "b" && h.in_flight == 1));
+        drop(b);
+        // not held idle for ten minutes: c runs now
+        let lease = c.wait(Duration::from_millis(200)).await.expect("c gets the slot");
+        let st = s.status();
+        assert_eq!((st.held.len(), st.held[0].session.as_str()), (1, "c"));
+        drop(lease);
+
+        // a session that already used its slot keeps it when one of its waiters leaves
+        let s = Slots::new("u", 1, Duration::from_secs(600), 10);
+        let a = ready(s.enter("a", None).unwrap());
+        let x = queued(s.enter("x", None).unwrap());
+        drop(a);
+        assert!(s.release("a"));
+        let x1 = x.wait(Duration::from_secs(1)).await.unwrap();
+        drop(x1);
+        assert_eq!(s.status().held[0].session, "x", "x keeps its slot while idle");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_waiter_frees_what_it_was_granted() {
+        let s = Slots::new("u", 1, Duration::from_secs(600), 10);
+        let a = ready(s.enter("a", None).unwrap());
+        let b = queued(s.enter("b", None).unwrap());
+        assert_eq!(b.wait(Duration::from_millis(20)).await.err(), Some(QueueError::Timeout));
+        drop(a);
+        assert!(s.release("a"));
+        assert!(s.status().held.is_empty() && s.status().queue.is_empty());
     }
 }
