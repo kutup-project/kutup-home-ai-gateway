@@ -10,7 +10,7 @@
 //!   kutup-ai-gateway create-admin USERNAME [CONFIG]         create an admin (prompts for the passphrase)
 //!   kutup-ai-gateway reset-password USERNAME [CONFIG]       new passphrase, signed out everywhere
 //!   kutup-ai-gateway link-oidc USERNAME SUBJECT [CONFIG]    link a local user to a sign-in provider account
-//!   kutup-ai-gateway unlink-oidc USERNAME [CONFIG]          remove that link, signed out everywhere
+//!   kutup-ai-gateway unlink-oidc USERNAME [CONFIG]          remove that link; ends the sessions that began with it
 //!
 //! CONFIG defaults to $KUTUP_AI_GATEWAY_CONFIG, then /etc/kutup-ai-gateway/config.toml.
 
@@ -20,7 +20,6 @@ mod client_ip;
 mod config;
 mod crypto;
 mod db;
-mod oidc_client;
 mod error;
 mod limits;
 mod models;
@@ -101,7 +100,7 @@ fn main() -> anyhow::Result<()> {
             };
             let (command, path) = match cmd {
                 "link-oidc" => {
-                    let Some(subject) = arg(2).filter(|s| !s.trim().is_empty()) else {
+                    let Some(subject) = arg(2) else {
                         bail!("{USAGE}");
                     };
                     (UserCommand::LinkOidc { subject }, arg(3))
@@ -160,23 +159,21 @@ async fn user_command(command: UserCommand, username: String, path: PathBuf) -> 
         }
         UserCommand::LinkOidc { subject } => {
             let user = user()?;
-            match db::link_oidc(&pool, user.id, subject.trim()).await? {
-                Ok(()) => println!("{username:?} is linked to the account with subject {:?}", subject.trim()),
-                Err(db::LinkError::InUse) => bail!("this account is linked to another local user"),
-                Err(db::LinkError::AlreadyLinked) => {
-                    bail!("{username:?} is linked to another account; run unlink-oidc first")
-                }
-                Err(db::LinkError::NoUser) => bail!("no user {username:?}"),
+            let subject = subject.trim();
+            if subject.is_empty() {
+                bail!("the subject is empty");
             }
+            if let Err(why) = db::link_oidc(&pool, user.id, subject).await? {
+                bail!("{}", why.message());
+            }
+            println!("user {username:?} linked to Kutup account {subject:?}");
         }
         UserCommand::UnlinkOidc => {
             let user = user()?;
-            if db::unlink_oidc(&pool, user.id).await? {
-                db::delete_user_sessions(&pool, user.id, None).await?;
-                println!("{username:?} is no longer linked; signed out everywhere");
-            } else {
-                println!("{username:?} was not linked");
+            if !db::unlink_oidc(&pool, user.id).await? {
+                bail!("user {username:?} is not linked");
             }
+            println!("user {username:?} is no longer linked to a Kutup account; its Kutup sessions are ended");
         }
     }
     pool.close().await;
@@ -271,7 +268,7 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         limiter: Arc::default(),
         ledger: Arc::default(),
         oidc: match &cfg.oidc {
-            Some(o) => Some(Arc::new(oidc_client::Oidc::new(o.clone(), &cfg.allowed_origins[0]).context("[oidc]")?)),
+            Some(o) => Some(Arc::new(kutup_home_oidc_client::Oidc::new(o.clone(), &cfg.allowed_origins[0]).context("[oidc]")?)),
             None => None,
         },
     };

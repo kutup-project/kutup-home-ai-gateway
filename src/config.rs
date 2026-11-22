@@ -21,10 +21,6 @@ pub struct Config {
     /// Days an admin session lasts without being used.
     #[serde(default = "default_session_days")]
     pub session_days: u32,
-    /// Hours after which a session that began with Kutup sign-in ends, however active it is
-    /// (the next sign-in reads the account's groups again).
-    #[serde(default = "default_oidc_session_hours")]
-    pub oidc_session_hours: u32,
     /// Reverse proxies in front of the gateway (addresses or CIDR networks). Only from these
     /// is `X-Forwarded-For` believed; it is used to count failed sign-ins per client.
     #[serde(default)]
@@ -61,7 +57,7 @@ pub struct Config {
     #[serde(rename = "upstream", default)]
     pub upstreams: Vec<Upstream>,
     /// "Sign in with Kutup" (kutup-home-accounts).
-    pub oidc: Option<crate::oidc_client::OidcConfig>,
+    pub oidc: Option<kutup_home_oidc_client::OidcConfig>,
 }
 
 /// One inference server (vLLM, llama.cpp, another OpenAI-compatible API).
@@ -173,9 +169,6 @@ impl Config {
         if self.session_days == 0 || self.log_retention_days == 0 {
             bail!("session_days and log_retention_days must be > 0");
         }
-        if self.oidc_session_hours == 0 {
-            bail!("oidc_session_hours must be > 0");
-        }
         if self.client_write_timeout_secs == 0
             || self.header_read_timeout_secs == 0
             || self.body_read_timeout_secs == 0
@@ -199,6 +192,10 @@ impl Config {
 }
 
 pub fn parse(text: &str) -> anyhow::Result<Config> {
+    // the setting has a new place; say so instead of "unknown field"
+    if text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("oidc_session_hours")) {
+        bail!("oidc_session_hours moved into [oidc] as session_hours");
+    }
     let cfg: Config = toml::from_str(text)?;
     cfg.validate()?;
     Ok(cfg)
@@ -221,9 +218,6 @@ fn yes() -> bool {
 }
 fn default_session_days() -> u32 {
     30
-}
-fn default_oidc_session_hours() -> u32 {
-    24
 }
 fn default_client_write_timeout() -> u64 {
     120
@@ -292,7 +286,7 @@ mod tests {
     fn global_defaults() {
         let c = parse(OK).unwrap();
         assert_eq!(c.listen, "127.0.0.1:8095".parse().unwrap());
-        assert_eq!((c.session_days, c.oidc_session_hours), (30, 24));
+        assert_eq!(c.session_days, 30);
         assert_eq!((c.log_retention_days, c.body_retention_days, c.body_max_bytes), (90, 30, 1_000_000));
         assert_eq!((c.client_write_timeout_secs, c.response_max_bytes), (120, 64 * 1024 * 1024));
         assert_eq!((c.header_read_timeout_secs, c.body_read_timeout_secs, c.max_connections), (180, 60, 512));
@@ -302,7 +296,9 @@ mod tests {
         let c = parse(&format!("trusted_proxies = ['127.0.0.1', '10.0.0.0/24']\n{OK}")).unwrap();
         assert!(c.trusted_proxies[1].contains("10.0.0.9".parse().unwrap()));
         assert!(parse(&format!("trusted_proxies = ['proxy.example.com']\n{OK}")).is_err());
-        assert!(parse(&format!("oidc_session_hours = 0\n{OK}")).is_err());
+        // the lifetime of sessions that began with Kutup sign-in lives in [oidc] now
+        let moved = parse(&format!("oidc_session_hours = 12\n{OK}")).unwrap_err().to_string();
+        assert_eq!(moved, "oidc_session_hours moved into [oidc] as session_hours");
         assert!(parse(&format!("no_such_key = 1\n{OK}")).is_err());
     }
 
@@ -329,7 +325,7 @@ mod tests {
             .collect();
         let c = parse(&all).expect("config.example.toml with the optional settings switched on");
         let o = c.oidc.expect("[oidc] example");
-        assert_eq!(o.admin_group.as_deref(), Some("admins"));
+        assert_eq!((o.admin_group.as_str(), o.session_hours), ("admins", 24));
         assert!(o.password_login && o.auto_create);
         assert!(!c.trusted_proxies.is_empty() && c.secret_key_file.is_some());
         assert!(c.upstreams[0].api_key_env.is_some() && !c.upstreams[0].context_lengths.is_empty());

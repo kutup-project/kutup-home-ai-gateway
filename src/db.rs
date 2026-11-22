@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use kutup_home_oidc_client::{Identity, LinkRefusal, OidcConfig, SignInRefusal};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{FromRow, SqlitePool};
@@ -39,7 +40,8 @@ pub struct SessionUser {
     pub username: String,
     pub is_admin: bool,
     /// Linked to an account of the sign-in provider ("Sign in with Kutup").
-    pub oidc_linked: bool,
+    #[serde(skip)]
+    pub kutup_linked: bool,
     #[serde(skip)]
     pub last_seen: i64,
     /// Fixed end of the session (sessions that began with Kutup sign-in).
@@ -54,7 +56,8 @@ pub struct User {
     pub disabled: bool,
     pub created_at: i64,
     pub last_login_at: Option<i64>,
-    pub oidc_linked: bool,
+    /// Linked to an account of the sign-in provider ("Sign in with Kutup").
+    pub kutup_linked: bool,
 }
 
 pub async fn user_count(pool: &SqlitePool) -> sqlx::Result<i64> {
@@ -66,7 +69,7 @@ pub async fn user_count(pool: &SqlitePool) -> sqlx::Result<i64> {
 
 pub async fn list_users(pool: &SqlitePool) -> sqlx::Result<Vec<User>> {
     sqlx::query_as(
-        "SELECT id, username, disabled, created_at, last_login_at, oidc_sub IS NOT NULL AS oidc_linked
+        "SELECT id, username, disabled, created_at, last_login_at, oidc_sub IS NOT NULL AS kutup_linked
          FROM users ORDER BY username",
     )
     .fetch_all(pool)
@@ -134,19 +137,29 @@ pub async fn touch_login(pool: &SqlitePool, id: i64, now: i64) -> sqlx::Result<(
     Ok(())
 }
 
-/// `absolute` is the session's fixed end, if it has one; it is never valid after that,
-/// whatever `expires_at` (the sliding expiry) says.
+/// What a session that began with Kutup sign-in has on top of a passphrase session.
+#[derive(Debug, Clone, Copy)]
+pub struct KutupSession<'a> {
+    /// The session's fixed end: it is never valid after that, whatever `expires_at` (the
+    /// sliding expiry) says.
+    pub absolute_expires_at: i64,
+    /// The ID token of the sign-in, for signing out at the provider too.
+    pub id_token: &'a str,
+}
+
+/// `kutup` is set for a session that began with Kutup sign-in.
 pub async fn create_session(
     pool: &SqlitePool,
     token_hash: &str,
     user_id: i64,
     now: i64,
     expires_at: i64,
-    absolute: Option<i64>,
+    kutup: Option<KutupSession<'_>>,
 ) -> sqlx::Result<()> {
+    let absolute = kutup.map(|k| k.absolute_expires_at);
     sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, created_at, last_seen, expires_at, absolute_expires_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO sessions (token_hash, user_id, created_at, last_seen, expires_at, absolute_expires_at, id_token)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
         .bind(token_hash)
         .bind(user_id)
@@ -154,6 +167,7 @@ pub async fn create_session(
         .bind(now)
         .bind(absolute.map_or(expires_at, |a| a.min(expires_at)))
         .bind(absolute)
+        .bind(kutup.map(|k| k.id_token))
         .execute(pool)
         .await?;
     Ok(())
@@ -165,7 +179,7 @@ pub async fn session_user(
     now: i64,
 ) -> sqlx::Result<Option<SessionUser>> {
     sqlx::query_as(
-        "SELECT u.id, u.username, u.is_admin, u.oidc_sub IS NOT NULL AS oidc_linked, s.last_seen, s.absolute_expires_at
+        "SELECT u.id, u.username, u.is_admin, u.oidc_sub IS NOT NULL AS kutup_linked, s.last_seen, s.absolute_expires_at
          FROM sessions s JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = ?1 AND s.expires_at > ?2
            AND (s.absolute_expires_at IS NULL OR s.absolute_expires_at > ?2) AND u.disabled = 0",
@@ -191,12 +205,14 @@ pub async fn touch_session(
     Ok(())
 }
 
-pub async fn delete_session(pool: &SqlitePool, token_hash: &str) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
-        .bind(token_hash)
-        .execute(pool)
-        .await?;
-    Ok(())
+/// Ends a session. Returns the ID token it began with, if it began with Kutup sign-in.
+pub async fn delete_session(pool: &SqlitePool, token_hash: &str) -> sqlx::Result<Option<String>> {
+    let id_token: Option<Option<String>> =
+        sqlx::query_scalar("DELETE FROM sessions WHERE token_hash = ? RETURNING id_token")
+            .bind(token_hash)
+            .fetch_optional(pool)
+            .await?;
+    Ok(id_token.flatten())
 }
 
 pub async fn delete_user_sessions(
@@ -1040,96 +1056,57 @@ pub async fn delete_upstream(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
         == 1)
 }
 
-/// Why a Kutup sign-in was not accepted here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OidcRefusal {
-    /// Not in one of `allowed_groups`.
-    NotAllowed,
-    /// The account is not linked to a local user, and a local user with its name exists.
-    /// Nothing is linked by name: the local user links the account while signed in, or an
-    /// admin does it (`link-oidc`).
-    NameTaken,
-    /// The account is not linked to a local user and `auto_create` is off.
-    NoLocalUser,
-    /// The provider's username cannot be a username here.
-    BadUsername,
-    /// The local user is disabled.
-    Disabled,
-}
-
-impl OidcRefusal {
-    /// Code for the sign-in page (`/?login_error=…`).
-    pub fn code(self) -> &'static str {
-        match self {
-            OidcRefusal::NameTaken => "name_taken",
-            _ => "denied",
-        }
-    }
-
-    pub fn reason(self) -> &'static str {
-        match self {
-            OidcRefusal::NotAllowed => "the account is not in an allowed group",
-            OidcRefusal::NameTaken => {
-                "a local user with this name exists and is not linked to this account; \
-                 link it from that user's settings page or with `link-oidc`"
-            }
-            OidcRefusal::NoLocalUser => "no local user is linked to this account (auto_create is off)",
-            OidcRefusal::BadUsername => "the account's username is not a valid username here",
-            OidcRefusal::Disabled => "the local user is disabled",
-        }
-    }
-}
-
-/// Finds the local user linked to the account of a Kutup sign-in (by its subject, never by
-/// name), or creates one on first sign-in when `auto_create` is on and the name is free.
+/// Finds the local user linked to the account of a Kutup sign-in, or creates one at the
+/// account's first sign-in when `auto_create` is on and its name is free.
+///
+/// The local user is the one linked to the account's stable subject. The username the provider
+/// reports never selects an existing local user: whoever can pick that name at the provider
+/// would take the local user over. An existing user is linked on purpose ([`link_oidc`]).
 pub async fn oidc_user(
     pool: &SqlitePool,
-    c: &crate::oidc_client::Claims,
-    cfg: &crate::oidc_client::OidcConfig,
+    who: &Identity,
+    cfg: &OidcConfig,
     now: i64,
-) -> sqlx::Result<Result<i64, OidcRefusal>> {
-    if !c.allowed(cfg) {
-        return Ok(Err(OidcRefusal::NotAllowed));
+) -> sqlx::Result<Result<i64, SignInRefusal>> {
+    if !who.allowed(cfg) {
+        return Ok(Err(SignInRefusal::NotAllowed));
     }
     let linked: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE oidc_sub = ?")
-        .bind(&c.sub)
+        .bind(&who.subject)
         .fetch_optional(pool)
         .await?;
     let id = match linked {
         Some(i) => i,
         None => {
-            if crate::auth::check_username(&c.username).is_err() {
-                return Ok(Err(OidcRefusal::BadUsername));
-            }
             let taken: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE username = ?")
-                .bind(&c.username)
+                .bind(&who.username)
                 .fetch_optional(pool)
                 .await?;
-            if taken.is_some() {
-                return Ok(Err(OidcRefusal::NameTaken));
-            }
-            if !cfg.auto_create {
-                return Ok(Err(OidcRefusal::NoLocalUser));
-            }
+            let valid = crate::auth::check_username(&who.username).is_ok();
+            let new = match who.new_user(cfg, valid, taken.is_some()) {
+                Ok(n) => n,
+                Err(why) => return Ok(Err(why)),
+            };
+            // '!' is not a passphrase hash: no passphrase signs this user in
             let r = sqlx::query(
                 "INSERT INTO users (username, password_hash, is_admin, created_at, updated_at, oidc_sub)
                  VALUES (?, '!', ?, ?, ?, ?) ON CONFLICT DO NOTHING",
             )
-            .bind(&c.username)
-            .bind(c.is_admin(cfg).unwrap_or(false))
+            .bind(&new.username)
+            .bind(new.is_admin)
             .bind(now)
             .bind(now)
-            .bind(&c.sub)
+            .bind(&who.subject)
             .execute(pool)
             .await?;
             if r.rows_affected() == 0 {
                 // created by someone else in this instant
-                return Ok(Err(OidcRefusal::NameTaken));
+                return Ok(Err(SignInRefusal::UsernameTaken));
             }
             r.last_insert_rowid()
         }
     };
-    if let Some(admin) = c.is_admin(cfg) {
+    if let Some(admin) = who.admin(cfg) {
         sqlx::query("UPDATE users SET is_admin = ? WHERE id = ?")
             .bind(admin)
             .bind(id)
@@ -1140,37 +1117,16 @@ pub async fn oidc_user(
         .bind(id)
         .fetch_one(pool)
         .await?;
-    Ok(if disabled { Err(OidcRefusal::Disabled) } else { Ok(id) })
+    Ok(if disabled { Err(SignInRefusal::Disabled) } else { Ok(id) })
 }
 
-/// Why an account could not be linked to a local user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkError {
-    /// The account is linked to another local user.
-    InUse,
-    /// The local user is linked to another account (unlink it first).
-    AlreadyLinked,
-    NoUser,
-}
-
-impl LinkError {
-    /// Code for the settings page (`/settings?link_error=…`).
-    pub fn code(self) -> &'static str {
-        match self {
-            LinkError::InUse => "in_use",
-            LinkError::AlreadyLinked => "already_linked",
-            LinkError::NoUser => "failed",
-        }
-    }
-}
-
-/// Links a provider account (its subject) to a local user. Only called for a user who asked
-/// for it while signed in, or by an admin on the command line.
+/// Links a provider account (its subject) to a local user. Only called on purpose: for the
+/// user's own signed-in session, or by an admin (the admin page, `link-oidc`).
 pub async fn link_oidc(
     pool: &SqlitePool,
     user_id: i64,
-    sub: &str,
-) -> sqlx::Result<Result<(), LinkError>> {
+    subject: &str,
+) -> sqlx::Result<Result<(), LinkRefusal>> {
     let mut tx = pool.begin().await?;
     let current: Option<Option<String>> =
         sqlx::query_scalar("SELECT oidc_sub FROM users WHERE id = ?")
@@ -1178,19 +1134,19 @@ pub async fn link_oidc(
             .fetch_optional(&mut *tx)
             .await?;
     let out = match current {
-        None => Err(LinkError::NoUser),
-        Some(Some(s)) if s == sub => Ok(()),
-        Some(Some(_)) => Err(LinkError::AlreadyLinked),
+        None => Err(LinkRefusal::NoSuchUser),
+        Some(Some(s)) if s == subject => Ok(()),
+        Some(Some(_)) => Err(LinkRefusal::AlreadyLinked),
         Some(None) => {
             let owner: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE oidc_sub = ?")
-                .bind(sub)
+                .bind(subject)
                 .fetch_optional(&mut *tx)
                 .await?;
             if owner.is_some() {
-                Err(LinkError::InUse)
+                Err(LinkRefusal::InUse)
             } else {
                 sqlx::query("UPDATE users SET oidc_sub = ? WHERE id = ?")
-                    .bind(sub)
+                    .bind(subject)
                     .bind(user_id)
                     .execute(&mut *tx)
                     .await?;
@@ -1202,13 +1158,23 @@ pub async fn link_oidc(
     Ok(out)
 }
 
-/// Removes a local user's link; true if there was one.
+/// Removes a local user's link and ends the user's sessions that began with Kutup sign-in;
+/// `false` when the user does not exist or was not linked.
 pub async fn unlink_oidc(pool: &SqlitePool, user_id: i64) -> sqlx::Result<bool> {
+    let mut tx = pool.begin().await?;
     let r = sqlx::query("UPDATE users SET oidc_sub = NULL WHERE id = ? AND oidc_sub IS NOT NULL")
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(r.rows_affected() == 1)
+    let unlinked = r.rows_affected() == 1;
+    if unlinked {
+        sqlx::query("DELETE FROM sessions WHERE user_id = ? AND absolute_expires_at IS NOT NULL")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(unlinked)
 }
 
 #[cfg(test)]
@@ -1625,25 +1591,26 @@ mod tests {
         assert!(list_upstreams(&pool).await.unwrap().is_empty());
     }
 
-    fn claims(sub: &str, username: &str, groups: &[&str]) -> crate::oidc_client::Claims {
-        crate::oidc_client::Claims {
-            sub: sub.into(),
+    fn who(subject: &str, username: &str, groups: &[&str]) -> Identity {
+        Identity {
+            subject: subject.into(),
             username: username.into(),
             groups: groups.iter().map(|g| g.to_string()).collect(),
             ..Default::default()
         }
     }
 
-    fn oidc_cfg(admin_group: Option<&str>, auto_create: bool) -> crate::oidc_client::OidcConfig {
-        crate::oidc_client::OidcConfig {
+    fn oidc_cfg(admin_group: &str, auto_create: bool) -> OidcConfig {
+        OidcConfig {
             issuer: "https://accounts.example.com".into(),
             client_id: "gateway".into(),
             client_secret_file: "/nonexistent".into(),
             label: "Kutup".into(),
             password_login: true,
             auto_create,
-            admin_group: admin_group.map(String::from),
+            admin_group: admin_group.into(),
             allowed_groups: vec![],
+            session_hours: 24,
         }
     }
 
@@ -1661,10 +1628,10 @@ mod tests {
         let local = create_user(&pool, "alice", "hash", 1).await.unwrap().unwrap();
 
         // an account that merely has the name of a local admin gets nothing, whatever the config
-        for cfg in [oidc_cfg(None, true), oidc_cfg(Some("admins"), true), oidc_cfg(None, false)] {
+        for cfg in [oidc_cfg("", true), oidc_cfg("admins", true), oidc_cfg("", false)] {
             for name in ["alice", "ALICE"] {
-                let r = oidc_user(&pool, &claims("sub-evil", name, &[]), &cfg, 2).await.unwrap();
-                assert_eq!(r, Err(OidcRefusal::NameTaken));
+                let r = oidc_user(&pool, &who("sub-evil", name, &["admins"]), &cfg, 2).await.unwrap();
+                assert_eq!(r, Err(SignInRefusal::UsernameTaken));
             }
             assert_eq!(user_row(&pool, local).await, (true, None), "the local admin is untouched");
         }
@@ -1672,49 +1639,59 @@ mod tests {
         // the user links the account explicitly; from then on the subject finds it
         assert_eq!(link_oidc(&pool, local, "sub-alice").await.unwrap(), Ok(()));
         assert_eq!(link_oidc(&pool, local, "sub-alice").await.unwrap(), Ok(()), "linking twice is fine");
-        assert_eq!(link_oidc(&pool, local, "sub-other").await.unwrap(), Err(LinkError::AlreadyLinked));
+        assert_eq!(link_oidc(&pool, local, "sub-other").await.unwrap(), Err(LinkRefusal::AlreadyLinked));
         // ... also after the provider renamed the account
-        let r = oidc_user(&pool, &claims("sub-alice", "alice.new", &[]), &oidc_cfg(None, true), 3).await.unwrap();
+        let r = oidc_user(&pool, &who("sub-alice", "alice.new", &[]), &oidc_cfg("", true), 3).await.unwrap();
         assert_eq!(r, Ok(local));
         // another account with the name still gets nothing
-        let r = oidc_user(&pool, &claims("sub-evil", "alice", &[]), &oidc_cfg(None, true), 3).await.unwrap();
-        assert_eq!(r, Err(OidcRefusal::NameTaken));
+        let r = oidc_user(&pool, &who("sub-evil", "alice", &[]), &oidc_cfg("", true), 3).await.unwrap();
+        assert_eq!(r, Err(SignInRefusal::UsernameTaken));
 
         // a subject belongs to one local user
         let bob = create_user(&pool, "bob", "hash", 1).await.unwrap().unwrap();
-        assert_eq!(link_oidc(&pool, bob, "sub-alice").await.unwrap(), Err(LinkError::InUse));
-        assert_eq!(link_oidc(&pool, 999, "sub-x").await.unwrap(), Err(LinkError::NoUser));
+        assert_eq!(link_oidc(&pool, bob, "sub-alice").await.unwrap(), Err(LinkRefusal::InUse));
+        assert_eq!(link_oidc(&pool, 999, "sub-x").await.unwrap(), Err(LinkRefusal::NoSuchUser));
+
+        // unlinking ends the sessions that began with Kutup sign-in, and only those
+        create_session(&pool, "pw", local, 100, 1_000, None).await.unwrap();
+        let kutup = KutupSession { absolute_expires_at: 900, id_token: "h.c.s" };
+        create_session(&pool, "sso", local, 100, 1_000, Some(kutup)).await.unwrap();
+        create_session(&pool, "bob-sso", bob, 100, 1_000, Some(kutup)).await.unwrap();
         assert!(unlink_oidc(&pool, local).await.unwrap());
+        assert!(session_user(&pool, "sso", 200).await.unwrap().is_none());
+        assert!(session_user(&pool, "pw", 200).await.unwrap().is_some());
+        assert!(session_user(&pool, "bob-sso", 200).await.unwrap().is_some());
         assert!(!unlink_oidc(&pool, local).await.unwrap());
+        assert!(!unlink_oidc(&pool, 999).await.unwrap());
         assert_eq!(link_oidc(&pool, bob, "sub-alice").await.unwrap(), Ok(()));
     }
 
     #[tokio::test]
     async fn oidc_first_sign_in_and_admin_sync() {
         let pool = test_pool().await;
-        let cfg = oidc_cfg(Some("admins"), true);
+        let cfg = oidc_cfg("admins", true);
         // a free name: a new user, admin by group
-        let id = oidc_user(&pool, &claims("s1", "carol", &["admins"]), &cfg, 1).await.unwrap().unwrap();
+        let id = oidc_user(&pool, &who("s1", "carol", &["admins"]), &cfg, 1).await.unwrap().unwrap();
         assert_eq!(user_row(&pool, id).await, (true, Some("s1".into())));
         // the group is gone at the next sign-in: no longer an admin
-        assert_eq!(oidc_user(&pool, &claims("s1", "carol", &[]), &cfg, 2).await.unwrap(), Ok(id));
+        assert_eq!(oidc_user(&pool, &who("s1", "carol", &[]), &cfg, 2).await.unwrap(), Ok(id));
         assert!(!user_row(&pool, id).await.0);
-        // admin_group unset: left as it is
-        assert_eq!(oidc_user(&pool, &claims("s1", "carol", &["admins"]), &oidc_cfg(None, true), 3).await.unwrap(), Ok(id));
+        // admin_group = "": left as it is
+        assert_eq!(oidc_user(&pool, &who("s1", "carol", &["admins"]), &oidc_cfg("", true), 3).await.unwrap(), Ok(id));
         assert!(!user_row(&pool, id).await.0);
 
         // without auto_create only linked accounts get in; odd names are refused
-        let r = oidc_user(&pool, &claims("s2", "dave", &[]), &oidc_cfg(None, false), 4).await.unwrap();
-        assert_eq!(r, Err(OidcRefusal::NoLocalUser));
+        let r = oidc_user(&pool, &who("s2", "dave", &[]), &oidc_cfg("", false), 4).await.unwrap();
+        assert_eq!(r, Err(SignInRefusal::NotLinked));
         for name in ["", "has space", "x/y"] {
-            let r = oidc_user(&pool, &claims("s3", name, &[]), &cfg, 4).await.unwrap();
-            assert_eq!(r, Err(OidcRefusal::BadUsername));
+            let r = oidc_user(&pool, &who("s3", name, &[]), &cfg, 4).await.unwrap();
+            assert_eq!(r, Err(SignInRefusal::UsernameInvalid));
         }
         let mut limited = cfg.clone();
         limited.allowed_groups = vec!["family".into()];
-        assert_eq!(oidc_user(&pool, &claims("s1", "carol", &[]), &limited, 5).await.unwrap(), Err(OidcRefusal::NotAllowed));
+        assert_eq!(oidc_user(&pool, &who("s1", "carol", &[]), &limited, 5).await.unwrap(), Err(SignInRefusal::NotAllowed));
         sqlx::query("UPDATE users SET disabled = 1 WHERE id = ?").bind(id).execute(&pool).await.unwrap();
-        assert_eq!(oidc_user(&pool, &claims("s1", "carol", &[]), &cfg, 6).await.unwrap(), Err(OidcRefusal::Disabled));
+        assert_eq!(oidc_user(&pool, &who("s1", "carol", &[]), &cfg, 6).await.unwrap(), Err(SignInRefusal::Disabled));
     }
 
     #[tokio::test]
@@ -1723,14 +1700,20 @@ mod tests {
         let u = create_user(&pool, "alice", "hash", 1).await.unwrap().unwrap();
         // a passphrase session slides; a Kutup session ends at its fixed end even when touched
         create_session(&pool, "pw", u, 100, 1_000, None).await.unwrap();
-        create_session(&pool, "sso", u, 100, 1_000, Some(500)).await.unwrap();
+        let kutup = KutupSession { absolute_expires_at: 500, id_token: "h.c.s" };
+        create_session(&pool, "sso", u, 100, 1_000, Some(kutup)).await.unwrap();
         let s = session_user(&pool, "sso", 499).await.unwrap().unwrap();
         assert_eq!(s.absolute_expires_at, Some(500));
         touch_session(&pool, "sso", 400, 9_000).await.unwrap();
         touch_session(&pool, "pw", 400, 9_000).await.unwrap();
         assert!(session_user(&pool, "sso", 500).await.unwrap().is_none());
         assert!(session_user(&pool, "pw", 500).await.unwrap().is_some());
+        // ending a session hands back the ID token it began with
+        assert_eq!(delete_session(&pool, "sso").await.unwrap().as_deref(), Some("h.c.s"));
+        assert_eq!(delete_session(&pool, "sso").await.unwrap(), None);
+        create_session(&pool, "sso2", u, 100, 1_000, Some(kutup)).await.unwrap();
         assert_eq!(prune_sessions(&pool, 500).await.unwrap(), 1);
-        assert!(!session_user(&pool, "pw", 500).await.unwrap().unwrap().oidc_linked);
+        assert!(!session_user(&pool, "pw", 500).await.unwrap().unwrap().kutup_linked);
+        assert_eq!(delete_session(&pool, "pw").await.unwrap(), None);
     }
 }

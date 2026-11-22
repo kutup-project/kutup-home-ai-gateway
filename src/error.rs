@@ -13,6 +13,8 @@ pub enum ApiError {
     NotFound,
     Conflict(&'static str),
     TooManyRequests,
+    /// A service this one needs does not answer.
+    Unavailable(&'static str),
     Internal(anyhow::Error),
 }
 
@@ -31,6 +33,7 @@ impl IntoResponse for ApiError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many attempts, wait a few minutes".into(),
             ),
+            ApiError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m.into()),
             ApiError::Internal(e) => {
                 error!("internal error: {e:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())

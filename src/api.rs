@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use kutup_home_oidc_client::{self as oidc_client, Link, LinkRefusal, Oidc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -35,17 +36,12 @@ pub struct AppState {
     pub limiter: Arc<Mutex<LoginLimiter>>,
     /// What requests in flight have reserved of their keys' limits.
     pub ledger: Arc<crate::limits::Ledger>,
-    pub oidc: Option<Arc<crate::oidc_client::Oidc>>,
+    pub oidc: Option<Arc<Oidc>>,
 }
 
 impl AppState {
     pub fn session_secs(&self) -> i64 {
         i64::from(self.cfg.session_days) * 86_400
-    }
-
-    /// Longest life of a session that began with Kutup sign-in.
-    pub fn oidc_session_secs(&self) -> i64 {
-        i64::from(self.cfg.oidc_session_hours) * 3_600
     }
 }
 
@@ -72,8 +68,13 @@ pub fn router(st: AppState) -> Router {
         .route("/logout", post(logout))
         .route("/me", get(me))
         .route("/me/password", post(change_password))
+        .route("/me/kutup-link", post(kutup_link_start))
         .route("/admins", get(list_admins).post(create_admin))
         .route("/admins/{id}", axum::routing::delete(delete_admin))
+        .route(
+            "/admins/{id}/kutup-link",
+            axum::routing::put(admin_link_user).delete(admin_unlink_user),
+        )
         .route("/keys", get(list_keys).post(create_key))
         .route(
             "/keys/{id}",
@@ -143,66 +144,79 @@ struct LoginBody {
 
 async fn auth_options(State(st): State<AppState>) -> Json<Value> {
     Json(json!({
-        "password": st.oidc.as_ref().is_none_or(|o| o.cfg.password_login),
-        "kutup": st.oidc.as_ref().map(|o| o.cfg.label.clone()),
+        "password": st.oidc.as_ref().is_none_or(|o| o.config().password_login),
+        "kutup": st.oidc.as_ref().map(|o| o.config().label.clone()),
     }))
 }
 
 #[derive(Deserialize)]
-struct KutupLoginQuery {
+struct NextQuery {
     next: Option<String>,
-    /// "1": link the account to the user who is signed in, instead of signing in.
-    link: Option<String>,
 }
 
-fn redirect_with_cookie(to: &str, cookie: &str) -> Response {
+/// Redirects, setting or clearing cookies on the way.
+fn redirect_with_cookies(to: &str, cookies: &[&str]) -> Response {
     let mut r = axum::response::Redirect::to(to).into_response();
-    if let Ok(v) = HeaderValue::from_str(cookie) {
-        r.headers_mut().append(header::SET_COOKIE, v);
+    for c in cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            r.headers_mut().append(header::SET_COOKIE, v);
+        }
     }
     r
 }
 
-/// "Sign in with Kutup": off to the account app.
-///
-/// With `link=1` the user who is signed in here asks to link the account they sign in to at
-/// the provider to their local user. This is the only way an existing local user gets linked
-/// from the web; a sign-in never links by name. The session cookie is SameSite=Strict, so
-/// another site cannot start this for a signed-in user.
+/// "Sign in with Kutup": off to the account app. The sign-in is bound to this browser with the
+/// state cookie; sign-ins in progress are bounded per client.
 async fn kutup_login(
     State(st): State<AppState>,
     ip: ClientIp,
-    headers: HeaderMap,
-    Query(q): Query<KutupLoginQuery>,
+    Query(q): Query<NextQuery>,
 ) -> ApiResult<Response> {
     let Some(o) = &st.oidc else {
         return Err(ApiError::NotFound);
     };
-    let (next, link) = if q.link.as_deref() == Some("1") {
-        let user = match auth::read_cookie(&headers) {
-            Some(t) => db::session_user(&st.pool, &auth::hash_token(&t), now()).await?,
-            None => None,
-        };
-        let Some(user) = user else {
-            return Ok(axum::response::Redirect::to("/").into_response());
-        };
-        ("/settings", Some(user.id))
-    } else {
-        (
-            crate::oidc_client::safe_next(q.next.as_deref().unwrap_or("/")),
-            None,
-        )
-    };
-    Ok(match o.start(next, &ip.key(), link).await {
-        Ok((url, state)) => redirect_with_cookie(
-            &url,
-            &crate::oidc_client::state_cookie(&state, st.cfg.cookie_secure),
+    let next = oidc_client::safe_next(q.next.as_deref());
+    Ok(match o.start(next, Some(&ip.key()), None).await {
+        Ok(s) => redirect_with_cookies(
+            &s.url,
+            &[&oidc_client::state_cookie(&s.state, st.cfg.cookie_secure)],
         ),
         Err(e) => {
-            tracing::warn!("Kutup sign-in unavailable: {e:#}");
+            tracing::warn!("Kutup sign-in unavailable: {e}");
             axum::response::Redirect::to("/?login_error=unavailable").into_response()
         }
     })
+}
+
+/// A signed-in user asks to link their local user to their account at the provider: answers
+/// with the provider URL to go to. This is the only way a user links an existing local user
+/// (an admin can do it by the account's subject); a sign-in never links by name. It is a POST
+/// with the session cookie and an allowed Origin (see `CurrentUser`), so another site cannot
+/// start it; the link itself happens in the callback.
+async fn kutup_link_start(
+    u: CurrentUser,
+    State(st): State<AppState>,
+    ip: ClientIp,
+) -> ApiResult<Response> {
+    let Some(o) = &st.oidc else {
+        return Err(ApiError::NotFound);
+    };
+    if u.user.kutup_linked {
+        return Err(ApiError::Conflict(LinkRefusal::AlreadyLinked.message()));
+    }
+    let link = Link {
+        user_id: u.user.id,
+        session: u.token_hash,
+    };
+    let s = o
+        .start("/settings", Some(&ip.key()), Some(link))
+        .await
+        .map_err(|e| {
+            tracing::warn!("Kutup sign-in unavailable: {e}");
+            ApiError::Unavailable("the Kutup sign-in service is not reachable")
+        })?;
+    let cookie = oidc_client::state_cookie(&s.state, st.cfg.cookie_secure);
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "url": s.url }))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -212,6 +226,7 @@ struct KutupCallback {
     error: Option<String>,
 }
 
+/// The provider's redirect back. The state cookie is cleared whatever the outcome.
 async fn kutup_callback(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -220,52 +235,70 @@ async fn kutup_callback(
     let Some(o) = &st.oidc else {
         return Err(ApiError::NotFound);
     };
-    let clear = crate::oidc_client::clear_state_cookie(st.cfg.cookie_secure);
-    let to = |path: &str| Ok(redirect_with_cookie(path, &clear));
+    let clear = oidc_client::clear_state_cookie(st.cfg.cookie_secure);
+    let fail = |why: &str| Ok(redirect_with_cookies(&format!("/?login_error={why}"), &[&clear]));
     if q.error.is_some() {
-        return to("/?login_error=denied");
+        return fail("denied");
     }
     let (Some(code), Some(state)) = (q.code, q.state) else {
-        return to("/?login_error=failed");
+        tracing::warn!("Kutup sign-in failed: the callback has no code or no state");
+        return fail("failed");
     };
-    let cookie_state = crate::oidc_client::read_state_cookie(&headers);
+    let cookie_state = oidc_client::state_from_cookies(
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
     let done = match o.finish(&code, &state, cookie_state.as_deref()).await {
         Ok(x) => x,
         Err(e) => {
-            tracing::warn!("Kutup sign-in failed: {e:#}");
-            return to("/?login_error=failed");
+            tracing::warn!("Kutup sign-in failed: {e}");
+            return fail("failed");
         }
     };
-    let claims = &done.claims;
+    let who = &done.identity;
     let now = now();
 
     // a signed-in user asked to link this account to their local user
-    if let Some(user_id) = done.link {
-        if !claims.allowed(&o.cfg) {
-            return to("/settings?link_error=denied");
-        }
-        return match db::link_oidc(&st.pool, user_id, &claims.sub).await? {
+    if let Some(link) = &done.link {
+        // the session that asked must still be there, and still be that user's
+        let asked_by = db::session_user(&st.pool, &link.session, now).await?;
+        let outcome = if asked_by.is_none_or(|u| u.id != link.user_id) {
+            Err(LinkRefusal::SessionEnded)
+        } else if !who.allowed(o.config()) {
+            Err(LinkRefusal::NotAllowed)
+        } else {
+            db::link_oidc(&st.pool, link.user_id, &who.subject).await?
+        };
+        let code = match outcome {
             Ok(()) => {
-                tracing::info!(user_id, account = %claims.username, "local user linked to a Kutup account");
-                to("/settings?linked=1")
+                tracing::info!(user_id = link.user_id, account = %who.username, sub = %who.subject, "local user linked to a Kutup account by its owner");
+                LinkRefusal::LINKED
             }
-            Err(e) => {
-                tracing::info!(user_id, account = %claims.username, "linking refused: {e:?}");
-                to(&format!("/settings?link_error={}", e.code()))
+            Err(why) => {
+                tracing::info!(user_id = link.user_id, account = %who.username, sub = %who.subject, "linking refused: {}", why.message());
+                why.code()
             }
         };
+        return Ok(redirect_with_cookies(
+            &format!("/settings?kutup_link={code}"),
+            &[&clear],
+        ));
     }
 
-    let user_id = match db::oidc_user(&st.pool, claims, &o.cfg, now).await? {
+    let user_id = match db::oidc_user(&st.pool, who, o.config(), now).await? {
         Ok(id) => id,
         Err(why) => {
-            tracing::info!(account = %claims.username, sub = %claims.sub, "Kutup sign-in refused: {}", why.reason());
-            return to(&format!("/?login_error={}", why.code()));
+            // the subject is logged so that an admin can link the account
+            tracing::info!(account = %who.username, sub = %who.subject, "Kutup sign-in refused: {}", why.reason());
+            return fail(why.code());
         }
     };
-    // a session that began here ends at a fixed time, so that group changes take effect
-    let absolute = now + st.oidc_session_secs();
-    let max_age = st.session_secs().min(st.oidc_session_secs());
+    // a session that began here ends at a fixed time, so that group changes take effect; it
+    // keeps the ID token for signing out at the provider
+    let lifetime = o.config().session_secs();
+    let max_age = st.session_secs().min(lifetime);
     let token = auth::new_token();
     db::touch_login(&st.pool, user_id, now).await?;
     db::create_session(
@@ -274,18 +307,14 @@ async fn kutup_callback(
         user_id,
         now,
         now + max_age,
-        Some(absolute),
+        Some(db::KutupSession {
+            absolute_expires_at: now + lifetime,
+            id_token: &done.id_token,
+        }),
     )
     .await?;
     let cookie = auth::session_cookie(&token, max_age, st.cfg.cookie_secure);
-    let mut r = redirect_with_cookie(&done.next, &clear);
-    r.headers_mut().append(
-        header::SET_COOKIE,
-        cookie
-            .parse()
-            .map_err(|e: header::InvalidHeaderValue| ApiError::Internal(e.into()))?,
-    );
-    Ok(r)
+    Ok(redirect_with_cookies(&done.next, &[&clear, &cookie]))
 }
 
 async fn login(
@@ -295,7 +324,7 @@ async fn login(
     Json(b): Json<LoginBody>,
 ) -> ApiResult<Response> {
     auth::check_origin(&Method::POST, &headers, &st.cfg.allowed_origins)?;
-    if st.oidc.as_ref().is_some_and(|o| !o.cfg.password_login) {
+    if st.oidc.as_ref().is_some_and(|o| !o.config().password_login) {
         return Err(ApiError::Forbidden("sign in with Kutup"));
     }
     let now = now();
@@ -329,14 +358,30 @@ async fn login(
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
 
+/// Ends the session. For a session that began with Kutup sign-in, `redirect` is where the
+/// browser goes next to end the provider's session too; the ID token of the sign-in tells the
+/// provider that the request comes from this app, so it does not ask the user again.
 async fn logout(u: CurrentUser, State(st): State<AppState>) -> ApiResult<Response> {
-    db::delete_session(&st.pool, &u.token_hash).await?;
+    let id_token = db::delete_session(&st.pool, &u.token_hash).await?;
+    let redirect = match (&st.oidc, id_token) {
+        (Some(o), Some(t)) => o.end_session_url(&t).await,
+        _ => None,
+    };
     let cookie = auth::session_cookie("", 0, st.cfg.cookie_secure);
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "redirect": redirect })),
+    )
+        .into_response())
 }
 
-async fn me(u: CurrentUser) -> Json<Value> {
-    Json(json!({ "user": u.user, "version": env!("CARGO_PKG_VERSION") }))
+async fn me(u: CurrentUser, State(st): State<AppState>) -> Json<Value> {
+    // "Sign in with Kutup", when configured: its name and whether this user is linked to it
+    let kutup = st
+        .oidc
+        .as_ref()
+        .map(|o| json!({ "label": o.config().label, "linked": u.user.kutup_linked }));
+    Json(json!({ "user": u.user, "kutup": kutup, "version": env!("CARGO_PKG_VERSION") }))
 }
 
 #[derive(Deserialize)]
@@ -399,6 +444,54 @@ async fn delete_admin(
         return Err(ApiError::Conflict("you cannot delete yourself"));
     }
     if db::delete_user(&st.pool, id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+#[derive(Deserialize)]
+struct LinkUserBody {
+    /// The account's stable ID (`sub`) at the provider.
+    subject: String,
+}
+
+/// Admins: link a local user to a Kutup account by its subject.
+async fn admin_link_user(
+    AdminUser(me): AdminUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Json(b): Json<LinkUserBody>,
+) -> ApiResult<StatusCode> {
+    if st.oidc.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    let subject = b.subject.trim();
+    if subject.is_empty() || subject.chars().count() > 255 || subject.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest("subject: 1-255 characters".into()));
+    }
+    match db::link_oidc(&st.pool, id, subject).await? {
+        Ok(()) => {
+            tracing::info!(user_id = id, sub = %subject, admin = %me.user.username, "local user linked to a Kutup account by an admin");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(LinkRefusal::NoSuchUser) => Err(ApiError::NotFound),
+        Err(why) => Err(ApiError::Conflict(why.message())),
+    }
+}
+
+/// Admins: remove a user's link. Their sessions that began with Kutup sign-in end, and their
+/// next Kutup sign-in is refused until they are linked again.
+async fn admin_unlink_user(
+    AdminUser(me): AdminUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    if st.oidc.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    if db::unlink_oidc(&st.pool, id).await? {
+        tracing::info!(user_id = id, admin = %me.user.username, "Kutup account link removed by an admin");
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound)
@@ -945,5 +1038,346 @@ async fn release_slot(
         Err(ApiError::Conflict(
             "the session is not holding an idle slot",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use kutup_home_oidc_client::testing::FakeProvider;
+    use tower::ServiceExt as _;
+
+    const ORIGIN: &str = "https://llm.example.com";
+
+    struct App {
+        router: Router,
+        st: AppState,
+        provider: FakeProvider,
+    }
+
+    /// The gateway with "Sign in with Kutup" against a provider inside the test process.
+    async fn app(oidc: impl FnOnce(&mut oidc_client::OidcConfig)) -> App {
+        let provider = FakeProvider::start().await;
+        let mut oidc_cfg = provider.config("ai-gateway");
+        oidc(&mut oidc_cfg);
+        let cfg = crate::config::parse(&format!("allowed_origins = ['{ORIGIN}']")).unwrap();
+        let st = AppState {
+            cfg: Arc::new(cfg),
+            pool: db::test_pool().await,
+            http: reqwest::Client::new(),
+            catalog: Default::default(),
+            upstreams: Default::default(),
+            secret: Arc::new(Secret::test()),
+            limiter: Arc::default(),
+            ledger: Arc::default(),
+            oidc: Some(Arc::new(Oidc::new(oidc_cfg, ORIGIN).unwrap())),
+        };
+        App {
+            router: router(st.clone()),
+            st,
+            provider,
+        }
+    }
+
+    impl App {
+        async fn send(&self, method: Method, uri: &str, cookie: Option<&str>, body: Option<Value>) -> Response {
+            let mut req = Request::builder().method(method).uri(uri).header(header::ORIGIN, ORIGIN);
+            if let Some(c) = cookie {
+                req = req.header(header::COOKIE, c);
+            }
+            let body = match body {
+                Some(v) => {
+                    req = req.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(v.to_string())
+                }
+                None => Body::empty(),
+            };
+            self.router.clone().oneshot(req.body(body).unwrap()).await.unwrap()
+        }
+
+        async fn get(&self, uri: &str, cookie: Option<&str>) -> Response {
+            self.send(Method::GET, uri, cookie, None).await
+        }
+
+        /// The browser's part of a sign-in: to the provider and back to the callback.
+        async fn through_provider(&self, started: &Response, authorize_url: &str) -> Response {
+            let state_cookie = cookie_pair(started, oidc_client::STATE_COOKIE).expect("state cookie");
+            let back = self.provider.authorize(authorize_url);
+            self.get(
+                &format!("/auth/kutup/callback?code={}&state={}", back.code, back.state),
+                Some(&state_cookie),
+            )
+            .await
+        }
+
+        /// Signs in with Kutup as the account the provider has signed in; the session cookie.
+        async fn sign_in(&self) -> Result<String, String> {
+            let r = self.get("/auth/kutup/login?next=%2Fkeys", None).await;
+            let url = location(&r).to_string();
+            let r = self.through_provider(&r, &url).await;
+            cookie_pair(&r, auth::COOKIE).ok_or_else(|| location(&r).to_string())
+        }
+
+        /// A local user with a passphrase session.
+        async fn local_user(&self, name: &str) -> (i64, String) {
+            let id = db::create_user(&self.st.pool, name, "hash", 1).await.unwrap().unwrap();
+            let token = auth::new_token();
+            db::create_session(&self.st.pool, &auth::hash_token(&token), id, now(), now() + 600, None).await.unwrap();
+            (id, format!("{}={token}", auth::COOKIE))
+        }
+
+        /// Starts linking from Settings and goes through the provider; where the browser lands.
+        async fn link(&self, session: &str) -> String {
+            let r = self.send(Method::POST, "/api/me/kutup-link", Some(session), None).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let state = cookie_pair(&r, oidc_client::STATE_COOKIE).expect("state cookie");
+            let url = json_body(r).await["url"].as_str().unwrap().to_string();
+            let back = self.provider.authorize(&url);
+            let r = self.get(&format!("/auth/kutup/callback?code={}&state={}", back.code, back.state), Some(&state)).await;
+            assert!(cookie_pair(&r, auth::COOKIE).is_none(), "linking starts no session");
+            location(&r).to_string()
+        }
+    }
+
+    fn location(r: &Response) -> &str {
+        r.headers().get(header::LOCATION).expect("a redirect").to_str().unwrap()
+    }
+
+    fn set_cookies(r: &Response) -> Vec<&str> {
+        r.headers().get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap()).collect()
+    }
+
+    /// `name=value` of a cookie the response sets (not one it clears).
+    fn cookie_pair(r: &Response, name: &str) -> Option<String> {
+        set_cookies(r)
+            .iter()
+            .filter_map(|c| c.split(';').next())
+            .find(|p| p.split_once('=').is_some_and(|(k, v)| k == name && !v.is_empty()))
+            .map(str::to_string)
+    }
+
+    async fn json_body(r: Response) -> Value {
+        let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn kutup_sign_in_session_and_sign_out() {
+        let app = app(|_| {}).await;
+        let r = app.get("/auth/kutup/login?next=%2Fkeys", None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let url = location(&r).to_string();
+        assert!(url.starts_with(&format!("{}/oauth2/authorize?", app.provider.issuer())));
+        assert!(url.contains("redirect_uri=https%3A%2F%2Fllm.example.com%2Fauth%2Fkutup%2Fcallback"));
+        let cookies = set_cookies(&r);
+        assert_eq!(cookies.len(), 1);
+        for attr in ["kutup_oidc_state=", "HttpOnly", "SameSite=Lax", "Path=/auth/kutup", "; Secure"] {
+            assert!(cookies[0].contains(attr), "{attr}: {}", cookies[0]);
+        }
+
+        let r = app.through_provider(&r, &url).await;
+        assert_eq!(location(&r), "/keys");
+        assert!(set_cookies(&r).iter().any(|c| c.starts_with("kutup_oidc_state=;") && c.contains("Max-Age=0")));
+        let session = cookie_pair(&r, auth::COOKIE).expect("session cookie");
+        let max_age = format!("Max-Age={}", 24 * 3600);
+        assert!(set_cookies(&r).iter().any(|c| c.starts_with(auth::COOKIE) && c.contains(&max_age)), "the cookie lives as long as the session may");
+
+        // a new local user, linked by subject, admin by group; the session has a fixed end
+        let me = json_body(app.get("/api/me", Some(&session)).await).await;
+        assert_eq!(me["user"]["username"], "alice");
+        assert_eq!(me["kutup"], json!({ "label": "Kutup Home", "linked": true }));
+        assert!(me["user"].get("kutup_linked").is_none() && me["user"].get("oidc_linked").is_none());
+        let token_hash = auth::hash_token(session.split_once('=').unwrap().1);
+        let s = db::session_user(&app.st.pool, &token_hash, now()).await.unwrap().unwrap();
+        assert!(s.is_admin && s.kutup_linked);
+        assert!(s.absolute_expires_at.is_some_and(|t| (t - now() - 24 * 3600).abs() < 60));
+        let admins = json_body(app.get("/api/admins", Some(&session)).await).await;
+        assert_eq!(admins[0]["kutup_linked"], true);
+
+        // signing out ends the session here and sends the browser to the provider with the ID token
+        let r = app.send(Method::POST, "/api/logout", Some(&session), None).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(set_cookies(&r).iter().any(|c| c.starts_with(auth::COOKIE) && c.contains("Max-Age=0")));
+        let redirect = json_body(r).await["redirect"].as_str().expect("redirect").to_string();
+        assert!(redirect.starts_with(&format!("{}/oauth2/logout?id_token_hint=ey", app.provider.issuer())), "{redirect}");
+        assert!(redirect.contains("client_id=ai-gateway"));
+        assert!(redirect.ends_with("post_logout_redirect_uri=https%3A%2F%2Fllm.example.com%2F"), "{redirect}");
+        assert_eq!(app.get("/api/me", Some(&session)).await.status(), StatusCode::UNAUTHORIZED);
+
+        // a passphrase session has no provider session to end
+        let (_, pw) = app.local_user("bob").await;
+        let r = app.send(Method::POST, "/api/logout", Some(&pw), None).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(json_body(r).await, json!({ "redirect": null }));
+    }
+
+    #[tokio::test]
+    async fn kutup_sign_in_is_bound_to_the_browser() {
+        let app = app(|_| {}).await;
+        // hostile `next` values neither panic nor leave the site (tab, newline, backslash, //)
+        for next in ["%2F%09%2Fevil.example", "%2F%0A%2Fevil.example", "%2F%5Cevil.example", "%2F%2Fevil.example", "https%3A%2F%2Fevil.example"] {
+            let r = app.get(&format!("/auth/kutup/login?next={next}"), None).await;
+            assert_eq!(r.status(), StatusCode::SEE_OTHER, "{next}");
+            let url = location(&r).to_string();
+            let r = app.through_provider(&r, &url).await;
+            assert_eq!(location(&r), "/", "{next}");
+        }
+        assert_eq!(db::user_count(&app.st.pool).await.unwrap(), 1);
+
+        // the callback without the cookie, or with another one, fails and clears the cookie
+        let r = app.get("/auth/kutup/login", None).await;
+        let back = app.provider.authorize(location(&r));
+        let callback = format!("/auth/kutup/callback?code={}&state={}", back.code, back.state);
+        for c in [None, Some("kutup_oidc_state=somethingelse")] {
+            let r = app.get(&callback, c).await;
+            assert_eq!(location(&r), "/?login_error=failed");
+            assert!(set_cookies(&r).iter().any(|c| c.starts_with("kutup_oidc_state=;") && c.contains("Max-Age=0")));
+            assert!(cookie_pair(&r, auth::COOKIE).is_none(), "no session");
+        }
+        // which did not use up the sign-in of the browser that started it
+        let own = cookie_pair(&r, oidc_client::STATE_COOKIE).unwrap();
+        assert_eq!(location(&app.get(&callback, Some(&own)).await), "/");
+        // and a callback is good once
+        assert_eq!(location(&app.get(&callback, Some(&own)).await), "/?login_error=failed");
+        assert_eq!(location(&app.get("/auth/kutup/callback?error=access_denied", None).await), "/?login_error=denied");
+        assert_eq!(location(&app.get("/auth/kutup/callback?state=x", None).await), "/?login_error=failed");
+    }
+
+    #[tokio::test]
+    async fn kutup_sign_in_refusals() {
+        // a local user with the account's name is not taken over
+        let app = app(|_| {}).await;
+        let (alice, _) = app.local_user("alice").await;
+        assert_eq!(app.sign_in().await.unwrap_err(), "/?login_error=username_taken");
+        // an admin links the account by its subject: from then on it signs in as that user
+        db::link_oidc(&app.st.pool, alice, "sub-alice").await.unwrap().unwrap();
+        assert!(app.sign_in().await.is_ok());
+        assert_eq!(db::user_count(&app.st.pool).await.unwrap(), 1);
+        app.provider.sign_in_as("sub-x", "not a name", &[]);
+        assert_eq!(app.sign_in().await.unwrap_err(), "/?login_error=username_invalid");
+
+        let closed = self::app(|c| c.auto_create = false).await;
+        assert_eq!(closed.sign_in().await.unwrap_err(), "/?login_error=not_linked");
+        let family = self::app(|c| c.allowed_groups = vec!["family".into()]).await;
+        assert_eq!(family.sign_in().await.unwrap_err(), "/?login_error=denied");
+        assert_eq!(db::user_count(&family.st.pool).await.unwrap(), 0);
+
+        // admin_group = "": the provider's groups do not change admin rights here
+        let local_roles = self::app(|c| c.admin_group = String::new()).await;
+        let session = local_roles.sign_in().await.unwrap();
+        let s = db::session_user(&local_roles.st.pool, &auth::hash_token(session.split_once('=').unwrap().1), now()).await.unwrap().unwrap();
+        assert!(!s.is_admin, "a new user is no admin, whatever the groups say");
+    }
+
+    #[tokio::test]
+    async fn linking_from_settings() {
+        let app = app(|_| {}).await;
+        let (alice, session) = app.local_user("alice").await;
+
+        // needs the session and an allowed origin
+        let post = |cookie: Option<&str>, origin: Option<&'static str>| {
+            let mut req = Request::builder().method(Method::POST).uri("/api/me/kutup-link");
+            if let Some(c) = cookie {
+                req = req.header(header::COOKIE, c);
+            }
+            if let Some(o) = origin {
+                req = req.header(header::ORIGIN, o);
+            }
+            app.router.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        assert_eq!(post(None, Some(ORIGIN)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(post(Some(&session), Some("https://evil.example")).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(Some(&session), None).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(app.get("/auth/kutup/login?link=1", Some(&session)).await.status(), StatusCode::SEE_OTHER, "a plain sign-in, no link");
+
+        // not linked yet
+        let me = json_body(app.get("/api/me", Some(&session)).await).await;
+        assert_eq!(me["kutup"], json!({ "label": "Kutup Home", "linked": false }));
+
+        // the session that asked ends before the callback: nothing is linked
+        let (carol, ending) = app.local_user("carol").await;
+        let r = app.send(Method::POST, "/api/me/kutup-link", Some(&ending), None).await;
+        let state = cookie_pair(&r, oidc_client::STATE_COOKIE).unwrap();
+        let back = app.provider.authorize(json_body(r).await["url"].as_str().unwrap());
+        db::delete_user_sessions(&app.st.pool, carol, None).await.unwrap();
+        let r = app.get(&format!("/auth/kutup/callback?code={}&state={}", back.code, back.state), Some(&state)).await;
+        assert_eq!(location(&r), "/settings?kutup_link=failed");
+
+        // linked: the account now signs in as alice
+        assert_eq!(app.link(&session).await, "/settings?kutup_link=linked");
+        let me = json_body(app.get("/api/me", Some(&session)).await).await;
+        assert_eq!(me["kutup"]["linked"], true);
+        let sso = app.sign_in().await.unwrap();
+        assert_eq!(json_body(app.get("/api/me", Some(&sso)).await).await["user"]["id"], alice);
+        // once linked there is nothing to start
+        let r = app.send(Method::POST, "/api/me/kutup-link", Some(&session), None).await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(r).await["error"], "this user is already linked to a Kutup account");
+
+        // the same account cannot be linked to a second user
+        let (_, bob) = app.local_user("bob").await;
+        assert_eq!(app.link(&bob).await, "/settings?kutup_link=in_use");
+
+        // an account that may not use the app cannot be linked either
+        let family = self::app(|c| c.allowed_groups = vec!["family".into()]).await;
+        let (_, session) = family.local_user("alice").await;
+        assert_eq!(family.link(&session).await, "/settings?kutup_link=denied");
+    }
+
+    #[tokio::test]
+    async fn admins_link_and_unlink_users() {
+        let app = app(|_| {}).await;
+        let (_, admin) = app.local_user("root").await;
+        let (alice, _) = app.local_user("alice").await;
+        let (bob, _) = app.local_user("bob").await;
+        let uri = |id: i64| format!("/api/admins/{id}/kutup-link");
+        let put = async |id: i64, subject: &str| app.send(Method::PUT, &uri(id), Some(&admin), Some(json!({ "subject": subject }))).await;
+
+        assert_eq!(app.send(Method::PUT, &uri(alice), None, Some(json!({ "subject": "sub-alice" }))).await.status(), StatusCode::UNAUTHORIZED);
+        for bad in ["", "  ", "a\nb", &"x".repeat(256)] {
+            assert_eq!(put(alice, bad).await.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+        assert_eq!(put(999, "sub-alice").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(put(alice, " sub-alice ").await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(put(alice, "sub-alice").await.status(), StatusCode::NO_CONTENT, "the same link again is fine");
+        let r = put(alice, "sub-other").await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(r).await["error"], "this user is already linked to a Kutup account");
+        let r = put(bob, "sub-alice").await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(r).await["error"], "that Kutup account is linked to another user");
+
+        // the linked account signs in as alice; unlinking ends that session and the sign-in
+        let sso = app.sign_in().await.unwrap();
+        assert_eq!(json_body(app.get("/api/me", Some(&sso)).await).await["user"]["id"], alice);
+        assert_eq!(app.send(Method::DELETE, &uri(alice), Some(&admin), None).await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(app.get("/api/me", Some(&sso)).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(app.sign_in().await.unwrap_err(), "/?login_error=username_taken");
+        assert_eq!(app.send(Method::DELETE, &uri(alice), Some(&admin), None).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(app.send(Method::DELETE, &uri(999), Some(&admin), None).await.status(), StatusCode::NOT_FOUND);
+
+        // without [oidc] there is nothing to link to
+        let mut st = app.st.clone();
+        st.oidc = None;
+        let plain = router(st);
+        for (method, uri) in [(Method::PUT, uri(alice)), (Method::DELETE, uri(alice)), (Method::POST, "/api/me/kutup-link".to_string())] {
+            let req = Request::builder().method(method).uri(uri).header(header::ORIGIN, ORIGIN).header(header::COOKIE, &admin).header(header::CONTENT_TYPE, "application/json");
+            let r = plain.clone().oneshot(req.body(Body::from(r#"{"subject":"s"}"#)).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        }
+        let r = plain.oneshot(Request::get("/api/me").header(header::COOKIE, &admin).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(json_body(r).await["kutup"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_is_not_there() {
+        let app = app(|c| c.issuer = "http://127.0.0.1:9".into()).await;
+        assert_eq!(location(&app.get("/auth/kutup/login", None).await), "/?login_error=unavailable");
+        let (_, session) = app.local_user("alice").await;
+        let r = app.send(Method::POST, "/api/me/kutup-link", Some(&session), None).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json_body(r).await["error"], "the Kutup sign-in service is not reachable");
     }
 }
