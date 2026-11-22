@@ -1,5 +1,6 @@
 import i18n from './i18n'
 import type { Admin, Dashboard, KeyLimits, KeyWithUsage, LogDetail, LogRow, Me, UpstreamInfo, UpstreamInput, UsageReport, VirtualKey } from './types'
+import type { AppList } from './ui/components/app-switcher'
 
 export class ApiError extends Error {
   constructor(
@@ -107,6 +108,8 @@ export const api = {
   createAdmin: (username: string, password: string) => request<void>('POST', '/admins', { username, password }),
   deleteAdmin: (id: number) => request<void>('DELETE', `/admins/${id}`),
   /** starts linking the signed-in user to a Kutup account; go to the returned address */
+  /** The app switcher's list; empty without a linked Kutup account. */
+  apps: () => request<AppList>('GET', '/apps'),
   startKutupLink: () => request<{ url: string }>('POST', '/me/kutup-link'),
   linkUserKutup: (id: number, subject: string) => request<void>('PUT', `/admins/${id}/kutup-link`, { subject }),
   unlinkUserKutup: (id: number) => request<void>('DELETE', `/admins/${id}/kutup-link`),

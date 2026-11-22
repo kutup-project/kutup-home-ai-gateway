@@ -20,6 +20,9 @@ export const tr: Messages = {
     typeToConfirm: 'Onaylamak için {{phrase}} yazın',
   },
   shell: {
+    apps: 'Uygulamalar',
+    switchApp: 'Uygulama değiştir',
+    accountApp: 'Hesap',
     accountMenu: 'Hesap menüsü',
     accountSettings: 'Hesap ayarları',
     appearance: 'Görünüm',

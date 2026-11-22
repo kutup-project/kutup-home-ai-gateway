@@ -45,6 +45,12 @@ audited; the configuration and the admin API may still change between versions.
 - **Generation speed** per model and key: tokens per second from the first to the last
   streamed chunk of successful answers, plus time to first token. Idle time, the queue,
   non-streamed answers and answers without a usage report are not counted.
+- **App switcher** (with `[oidc]` and kutup-home-accounts): a menu next to the account menu
+  with every app the signed-in person may open. The server asks kutup-home-accounts with this
+  app's client secret, for users linked to an account that has signed in to this app at least
+  once, however the current session began. A change there shows within a minute, on the next
+  page load. When accounts cannot answer, the last list stays for up to 15 minutes, then the
+  menu is empty; the app itself is unaffected.
 - **Admin UI**: live slots and queue (release an idle slot), usage by key and model, error
   list, keys (create / edit / rotate / disable), request log, models per upstream, admins,
   settings.

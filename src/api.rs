@@ -67,6 +67,7 @@ pub fn router(st: AppState) -> Router {
         .route("/auth-options", get(auth_options))
         .route("/logout", post(logout))
         .route("/me", get(me))
+        .route("/apps", get(my_apps))
         .route("/me/password", post(change_password))
         .route("/me/kutup-link", post(kutup_link_start))
         .route("/admins", get(list_admins).post(create_admin))
@@ -373,6 +374,17 @@ async fn logout(u: CurrentUser, State(st): State<AppState>) -> ApiResult<Respons
         Json(json!({ "redirect": redirect })),
     )
         .into_response())
+}
+
+/// The app switcher's list: what the linked account may open, as the sign-in provider says. It
+/// does not matter how this session began. No link, no provider or no answer: no menu.
+async fn my_apps(u: CurrentUser, State(st): State<AppState>) -> ApiResult<Json<kutup_home_oidc_client::Apps>> {
+    let Some(oidc) = &st.oidc else { return Ok(Json(Default::default())) };
+    let Some(subject) = db::user_oidc_subject(&st.pool, u.user.id).await? else { return Ok(Json(Default::default())) };
+    Ok(Json(oidc.apps(&subject).await.unwrap_or_else(|e| {
+        tracing::warn!("app switcher: {e}");
+        Default::default()
+    })))
 }
 
 async fn me(u: CurrentUser, State(st): State<AppState>) -> Json<Value> {
@@ -1161,6 +1173,28 @@ mod tests {
     async fn json_body(r: Response) -> Value {
         let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn app_switcher() {
+        let app = app(|_| {}).await;
+        assert_eq!(app.get("/api/apps", None).await.status(), StatusCode::UNAUTHORIZED);
+        // not linked: no menu, and the provider is not asked
+        let (id, session) = app.local_user("carol").await;
+        app.provider.set_apps("sub-carol", json!([{"id": "ai-gateway", "name": "This app", "url": ORIGIN, "kind": "oidc", "icon": null}]));
+        let empty = json_body(app.get("/api/apps", Some(&session)).await).await;
+        assert_eq!((empty, app.provider.apps_requests()), (json!({"current": "", "apps": []}), 0));
+        // linked: the list, also for this passphrase session
+        db::link_oidc(&app.st.pool, id, "sub-carol").await.unwrap().unwrap();
+        let menu = json_body(app.get("/api/apps", Some(&session)).await).await;
+        assert_eq!((menu["current"].as_str(), menu["apps"][0]["id"].as_str()), (Some("ai-gateway"), Some("ai-gateway")));
+        // a provider that cannot answer costs the menu, not the request
+        let (other, session) = app.local_user("dave").await;
+        db::link_oidc(&app.st.pool, other, "sub-dave").await.unwrap().unwrap();
+        app.provider.set_apps("sub-dave", Value::Null);
+        let r = app.get("/api/apps", Some(&session)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(json_body(r).await, json!({"current": "", "apps": []}));
     }
 
     #[tokio::test]

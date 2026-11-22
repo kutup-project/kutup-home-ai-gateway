@@ -20,6 +20,9 @@ export const en = {
     typeToConfirm: 'Type {{phrase}} to confirm',
   },
   shell: {
+    apps: 'Apps',
+    switchApp: 'Switch app',
+    accountApp: 'Account',
     accountMenu: 'Account menu',
     accountSettings: 'Account settings',
     appearance: 'Appearance',

@@ -13,8 +13,10 @@ import { ModelsPage } from './pages/ModelsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import type { Me } from './types'
 import { AppShell, SidebarNavLink } from './ui/components/app-shell'
+import { AppSwitcher } from './ui/components/app-switcher'
 import { LoadingPanel } from './ui/components/states'
 import { UserMenu } from './ui/components/user-menu'
+import { useAppList } from './ui/lib/use-app-list'
 
 const SessionContext = createContext<Me | null>(null)
 
@@ -44,6 +46,7 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
   const me = useSession()
   const { t } = useTranslation()
   const navigate = useNavigate()
+  const apps = useAppList(api.apps)
   const signOut = () => {
     void api
       .logout()
@@ -73,6 +76,7 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
         </>
       }
       sidebarFooter={<p className="px-1 text-xs text-chrome-muted">kutup-ai-gateway {me.version}</p>}
+      switcher={<AppSwitcher list={apps} />}
       headerEnd={<UserMenu name={me.user.username} address={t('nav.admins')} settingsHref="/settings" onSignOut={signOut} />}
     >
       <Routes>
