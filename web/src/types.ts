@@ -2,12 +2,12 @@ export interface SessionUser {
   id: number
   username: string
   is_admin: boolean
-  /** Linked to an account of the sign-in provider. */
-  oidc_linked: boolean
 }
 
 export interface Me {
   user: SessionUser
+  /** "Sign in with Kutup", when the server has it: its name, and whether this user is linked to an account there */
+  kutup: { label: string; linked: boolean } | null
   version: string
 }
 
@@ -202,6 +202,8 @@ export interface Admin {
   disabled: boolean
   created_at: number
   last_login_at: number | null
+  /** Linked to an account of the sign-in provider. */
+  kutup_linked: boolean
 }
 
 export const emptyLimits = (): KeyLimits => ({

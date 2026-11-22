@@ -23,21 +23,6 @@ export function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
 
   const mismatch = again.length > 0 && next !== again
 
-  // "Sign in with …" is configured: its label, to offer linking the account to this user
-  const [provider, setProvider] = useState<string | null>(null)
-  useEffect(() => {
-    fetch('/api/auth-options')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((o: { kutup: string | null } | null) => setProvider(o?.kutup ?? null))
-      .catch(() => undefined)
-  }, [])
-  const params = new URLSearchParams(window.location.search)
-  const linkError = params.get('link_error')
-  const linkDone = params.get('linked') === '1'
-  const startLink = () => {
-    window.location.href = '/auth/kutup/login?link=1'
-  }
-
   const changePassword = async (e: FormEvent) => {
     e.preventDefault()
     if (next !== again) return
@@ -132,26 +117,49 @@ export function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
           </a>
         </Section>
 
-        {/* last on the page: it appears once the sign-in options are known, and nothing below it moves */}
-        {provider ? (
-          <Section
-            title={t('settings.link', { name: provider })}
-            description={
-              me.user.oidc_linked ? t('settings.linked', { name: provider }) : t('settings.linkDescription', { name: provider })
-            }
-          >
-            {linkDone ? <Alert variant="info">{t('settings.linkDone')}</Alert> : null}
-            {linkError ? (
-              <Alert variant="error">{t(`settings.linkError_${linkError}`, { defaultValue: t('settings.linkError_failed') })}</Alert>
-            ) : null}
-            {me.user.oidc_linked ? null : (
-              <Button variant="outline" onClick={startLink}>
-                {t('settings.linkAction', { name: provider })}
-              </Button>
-            )}
-          </Section>
-        ) : null}
+        {me.kutup ? <KutupSection label={me.kutup.label} linked={me.kutup.linked} /> : null}
       </PageBody>
     </div>
+  )
+}
+
+/** Linking this user to a Kutup account ("Sign in with Kutup"); the result comes back as `?kutup_link=`. */
+function KutupSection({ label, linked }: { label: string; linked: boolean }) {
+  const { t } = useTranslation()
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    const outcome = url.searchParams.get('kutup_link')
+    if (!outcome) return
+    url.searchParams.delete('kutup_link')
+    window.history.replaceState(null, '', url.pathname + url.search + url.hash)
+    if (outcome === 'linked') toast.success(t('kutup.link_linked'))
+    else setError(t(`kutup.link_${outcome}`, { defaultValue: t('kutup.link_failed') }))
+  }, [t])
+
+  const start = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const { url } = await api.startKutupLink()
+      window.location.href = url
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('kutup.link_failed'))
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Section title={t('kutup.title', { name: label })} description={t('kutup.description', { name: label })}>
+      <p className="text-sm">{linked ? t('kutup.linked', { name: label }) : t('kutup.notLinked')}</p>
+      {error ? <Alert variant="error">{error}</Alert> : null}
+      {linked ? null : (
+        <Button variant="outline" onClick={start} disabled={busy}>
+          {t('kutup.link', { name: label })}
+        </Button>
+      )}
+    </Section>
   )
 }

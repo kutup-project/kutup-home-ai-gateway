@@ -47,8 +47,13 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
   const signOut = () => {
     void api
       .logout()
-      .catch(() => undefined)
-      .then(() => {
+      .catch(() => null)
+      .then((out) => {
+        // a session that began with Kutup sign-in ends at the provider too
+        if (out?.redirect) {
+          window.location.href = out.redirect
+          return
+        }
         navigate('/', { replace: true })
         onSignedOut()
       })

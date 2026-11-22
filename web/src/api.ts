@@ -25,6 +25,9 @@ const SERVER_ERRORS: Record<string, string> = {
   'limits cannot be negative': 'errors.negativeLimits',
   'an upstream with this name exists': 'errors.upstreamTaken',
   'the expiry date must be in the future': 'errors.expiryPast',
+  'this user is already linked to a Kutup account': 'kutup.errorAlreadyLinked',
+  'that Kutup account is linked to another user': 'kutup.errorInUse',
+  'the Kutup sign-in service is not reachable': 'kutup.errorUnavailable',
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -52,7 +55,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const api = {
   me: () => request<Me>('GET', '/me'),
   login: (username: string, password: string) => request<void>('POST', '/login', { username, password }),
-  logout: () => request<void>('POST', '/logout'),
+  /** ends the session; `redirect` is where to go to end the sign-in provider's session too */
+  logout: () => request<{ redirect: string | null }>('POST', '/logout'),
   changePassword: (current: string, next: string) => request<void>('POST', '/me/password', { current, new: next }),
 
   dashboard: () => request<Dashboard>('GET', '/dashboard'),
@@ -102,4 +106,8 @@ export const api = {
   admins: () => request<Admin[]>('GET', '/admins'),
   createAdmin: (username: string, password: string) => request<void>('POST', '/admins', { username, password }),
   deleteAdmin: (id: number) => request<void>('DELETE', `/admins/${id}`),
+  /** starts linking the signed-in user to a Kutup account; go to the returned address */
+  startKutupLink: () => request<{ url: string }>('POST', '/me/kutup-link'),
+  linkUserKutup: (id: number, subject: string) => request<void>('PUT', `/admins/${id}/kutup-link`, { subject }),
+  unlinkUserKutup: (id: number) => request<void>('DELETE', `/admins/${id}/kutup-link`),
 }
