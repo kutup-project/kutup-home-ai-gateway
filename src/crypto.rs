@@ -75,10 +75,12 @@ impl Secret {
     }
 }
 
-/// Last 4 characters of a secret, to recognize it in the UI.
+/// The end of a secret, to recognize it in the UI: at most 4 characters and at most a quarter
+/// of it, so a short secret is not given away (nothing at all for fewer than 4 characters).
 pub fn hint(secret: &str) -> String {
     let chars: Vec<char> = secret.chars().collect();
-    chars[chars.len().saturating_sub(4)..].iter().collect()
+    let shown = (chars.len() / 4).min(4);
+    chars[chars.len() - shown..].iter().collect()
 }
 
 #[cfg(test)]
@@ -95,6 +97,11 @@ mod tests {
         bad.replace_range(bad.len() - 2.., "00");
         assert!(s.decrypt(&bad).is_err());
         assert!(Secret::test().decrypt(&enc).is_err());
-        assert_eq!(hint("sk-abc123"), "c123");
+        assert_eq!(hint("sk-abcdef0123456789"), "6789");
+        assert_eq!(hint("sk-abc123"), "23", "9 characters: a quarter, not 4");
+        assert_eq!(hint("abcd"), "d");
+        assert_eq!(hint("abc"), "");
+        assert_eq!(hint(""), "");
+        assert_eq!(hint("çğıöşü-çğıöşü-çğ"), "ü-çğ");
     }
 }
