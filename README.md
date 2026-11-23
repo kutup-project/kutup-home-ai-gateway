@@ -10,7 +10,7 @@ folder of static files.
 
 It is part of **Kutup Home**, a set of self-hosted apps for the home by the author of
 [Kutup](https://github.com/kutupbt/kutup). Each app can be used on its own; this one needs
-none of the others. If you run kutup-home-accounts (or any OpenID Connect provider), admins
+none of the others. If you run kutup-home-account (or any OpenID Connect provider), admins
 can sign in through it; otherwise they sign in with a passphrase.
 
 **Status:** early (0.1.x). It runs the author's home setup every day, with a handful of
@@ -45,8 +45,8 @@ audited; the configuration and the admin API may still change between versions.
 - **Generation speed** per model and key: tokens per second from the first to the last
   streamed chunk of successful answers, plus time to first token. Idle time, the queue,
   non-streamed answers and answers without a usage report are not counted.
-- **App switcher** (with `[oidc]` and kutup-home-accounts): a menu next to the account menu
-  with every app the signed-in person may open. The server asks kutup-home-accounts with this
+- **App switcher** (with `[oidc]` and kutup-home-account): a menu next to the account menu
+  with every app the signed-in person may open. The server asks kutup-home-account with this
   app's client secret, for users linked to an account that has signed in to this app at least
   once, however the current session began. A change there shows within a minute, on the next
   page load. When accounts cannot answer, the last list stays for up to 15 minutes, then the
@@ -270,7 +270,7 @@ One block per inference server. Upstreams can also be added in the admin UI inst
 
 ### `[oidc]` (optional)
 
-Sign-in to the admin UI through an OpenID Connect provider: kutup-home-accounts, or any
+Sign-in to the admin UI through an OpenID Connect provider: kutup-home-account, or any
 provider that signs ID tokens with ES256 and supports the authorization code flow with PKCE
 and client authentication with `client_secret_basic`.
 Register two addresses for the client there: the redirect URI
@@ -280,7 +280,7 @@ Register two addresses for the client there: the redirect URI
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `issuer` | **required** | The provider's issuer URL, e.g. `"https://accounts.example.com"`. |
+| `issuer` | **required** | The provider's issuer URL, e.g. `"https://account.example.com"`. |
 | `client_id` | **required** | Client id registered at the provider. |
 | `client_secret_file` | **required** | File that holds the client secret. |
 | `label` | `"Kutup Home"` | Name of the provider on the sign-in button. |

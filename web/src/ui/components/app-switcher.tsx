@@ -26,10 +26,10 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from './dropdo
 
 /*
  * Kutup's app switcher (packages/ui app-switcher), for Kutup Home, where the list comes from
- * kutup-home-accounts and not from the build. The same file in every Kutup Home app.
+ * kutup-home-account and not from the build. The same file in every Kutup Home app.
  */
 
-/** One entry, as kutup-home-accounts gives it. */
+/** One entry, as kutup-home-account gives it. */
 export interface SwitcherApp {
   id: string
   name: string
@@ -47,7 +47,7 @@ export interface AppList {
   apps: SwitcherApp[]
 }
 
-/** The names kutup-home-accounts accepts as `icon` (its src/apps.rs). */
+/** The names kutup-home-account accepts as `icon` (its src/apps.rs). */
 const GLYPHS: Record<string, LucideIcon> = {
   account: UserRound,
   book: BookOpen,

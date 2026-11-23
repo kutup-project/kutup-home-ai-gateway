@@ -23,12 +23,12 @@ header_read_timeout_secs = 180                   # time to send request headers;
 body_read_timeout_secs = 60                      # a request body may not stall longer than this
 max_connections = 512                            # connections served at once
 
-# Sign-in through an OpenID Connect provider (kutup-home-accounts, or any provider that
+# Sign-in through an OpenID Connect provider (kutup-home-account, or any provider that
 # signs ID tokens with ES256). Register there for this client:
 #   redirect URI:              <first allowed origin>/auth/kutup/callback
 #   post-logout redirect URI:  <first allowed origin>/
 # [oidc]
-# issuer = "https://accounts.example.com"
+# issuer = "https://account.example.com"
 # client_id = "ai-gateway"
 # client_secret_file = "/etc/kutup-ai-gateway/oidc-client-secret"
 # label = "Kutup Home"                           # text on the sign-in button

@@ -56,7 +56,7 @@ pub struct Config {
     /// Upstreams from this file; more can be added in the admin UI.
     #[serde(rename = "upstream", default)]
     pub upstreams: Vec<Upstream>,
-    /// "Sign in with Kutup" (kutup-home-accounts).
+    /// "Sign in with Kutup" (kutup-home-account).
     pub oidc: Option<kutup_home_oidc_client::OidcConfig>,
 }
 
