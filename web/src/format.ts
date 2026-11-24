@@ -1,6 +1,6 @@
-import i18n from './i18n'
+import i18n, { locale } from './i18n'
 
-export const locale = () => (i18n.resolvedLanguage === 'tr' ? 'tr-TR' : 'en-GB')
+export { locale }
 
 export function fmtCount(n: number | null | undefined): string {
   if (n == null) return '–'

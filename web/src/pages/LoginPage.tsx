@@ -9,7 +9,7 @@ import { Field } from '../ui/components/field'
 import { Input } from '../ui/components/input'
 import { PasswordInput } from '../ui/components/password-input'
 import { Alert } from '../ui/components/alert'
-import { LocaleToggle } from '../ui/components/locale-toggle'
+import { LanguageMenu } from '../ui/components/language-menu'
 import { ThemeToggle } from '../ui/components/theme-toggle'
 
 export function LoginPage({ onSignedIn }: { onSignedIn: () => void }) {
@@ -106,7 +106,7 @@ export function LoginPage({ onSignedIn }: { onSignedIn: () => void }) {
       </Card>
       <div className="flex items-center gap-2">
         <ThemeToggle onChrome={false} />
-        <LocaleToggle onChrome={false} />
+        <LanguageMenu onChrome={false} />
       </div>
     </div>
   )

@@ -104,28 +104,41 @@ pub fn valid_upstream_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// Why an upstream's values were refused (from the config file or the admin API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamInvalid {
+    Name,
+    BaseUrl,
+    MaxSessions,
+    /// A time or queue value.
+    OutOfRange,
+}
+
+impl UpstreamInvalid {
+    /// English text, naming the upstream.
+    pub fn text(self, name: &str) -> String {
+        match self {
+            Self::Name => format!("upstream name {name:?}: 1-48 letters, digits, '-', '_' or '.'"),
+            Self::BaseUrl => format!("upstream {name}: base_url must be an http(s) URL"),
+            Self::MaxSessions => format!("upstream {name}: max_sessions must be 1-1000"),
+            Self::OutOfRange => format!("upstream {name}: a time or queue value is out of range"),
+        }
+    }
+}
+
 impl Upstream {
-    /// Checks one upstream's values; the message is shown to the admin.
-    pub fn check(&self) -> Result<(), String> {
+    /// Checks one upstream's values.
+    pub fn check(&self) -> Result<(), UpstreamInvalid> {
         if !valid_upstream_name(&self.name) {
-            return Err(format!(
-                "upstream name {:?}: 1-48 letters, digits, '-', '_' or '.'",
-                self.name
-            ));
+            return Err(UpstreamInvalid::Name);
         }
         if !(self.base_url.starts_with("https://") || self.base_url.starts_with("http://"))
             || self.base_url.chars().any(char::is_whitespace)
         {
-            return Err(format!(
-                "upstream {}: base_url must be an http(s) URL",
-                self.name
-            ));
+            return Err(UpstreamInvalid::BaseUrl);
         }
         if self.max_sessions == 0 || self.max_sessions > 1000 {
-            return Err(format!(
-                "upstream {}: max_sessions must be 1-1000",
-                self.name
-            ));
+            return Err(UpstreamInvalid::MaxSessions);
         }
         if self.queue_max > 100_000
             || self.session_idle_secs > 86_400
@@ -133,10 +146,7 @@ impl Upstream {
             || self.read_timeout_secs == 0
             || self.read_timeout_secs > 86_400
         {
-            return Err(format!(
-                "upstream {}: a time or queue value is out of range",
-                self.name
-            ));
+            return Err(UpstreamInvalid::OutOfRange);
         }
         Ok(())
     }
@@ -157,7 +167,7 @@ impl Config {
         let mut names = HashSet::new();
         for u in &self.upstreams {
             if let Err(e) = u.check() {
-                bail!("{e}");
+                bail!("{}", e.text(&u.name));
             }
             if !names.insert(u.name.to_ascii_lowercase()) {
                 bail!("duplicate upstream {:?}", u.name);

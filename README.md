@@ -366,6 +366,24 @@ is the production example (it listens on port 8095 and expects the installed pat
 
 Checks: `cargo test`, `cargo clippy --all-targets`, `pnpm -C web typecheck`.
 
+## Languages
+
+The web interface ships English and Turkish and follows the browser until someone picks a
+language in the language menu (the choice is kept per browser, in local storage and in the
+`kutup-lang` cookie). Adding a language:
+
+1. `web/src/locales/<code>.ts`: a copy of `en.ts` translated, typed `Messages`; the compiler
+   lists every text that is missing.
+2. One line in `web/src/languages.ts` (code, name in the language itself, Intl locale).
+
+The server writes no pages of its own, so there is nothing to translate on its side.
+
+Refusals from the admin API carry a stable `code` next to the English `error` text
+(`{"error": "...", "code": "password_too_short", "params": {"min": 12}}`); the interface shows
+`errors.<code>` from the locale files and falls back to the English text. `cargo test` fails when
+the server can send a code that `en.ts` has no text for. Errors of the OpenAI-compatible API
+(`/v1/*`) keep OpenAI's format and are not translated.
+
 ## Third-party software
 
 The binary and the admin UI contain third-party software: Rust crates, JavaScript packages

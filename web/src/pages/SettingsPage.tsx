@@ -9,7 +9,7 @@ import { Card, CardContent } from '../ui/components/card'
 import { Field } from '../ui/components/field'
 import { PageBody, PageHeader, Section } from '../ui/components/page'
 import { PasswordInput } from '../ui/components/password-input'
-import { LocaleToggle } from '../ui/components/locale-toggle'
+import { LanguageMenu } from '../ui/components/language-menu'
 import { ThemeToggle } from '../ui/components/theme-toggle'
 
 export function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
@@ -54,7 +54,7 @@ export function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
         </Section>
 
         <Section title={t('settings.language')} description={t('settings.languageDescription')}>
-          <LocaleToggle onChrome={false} />
+          <LanguageMenu onChrome={false} />
         </Section>
 
         <Section title={t('settings.passphrase')} description={t('settings.passphraseDescription')}>

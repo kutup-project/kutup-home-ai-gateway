@@ -16,7 +16,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::auth::{self, AdminUser, CurrentUser, LoginLimiter};
 use crate::client_ip::ClientIp;
-use crate::config::{Config, Upstream};
+use crate::config::{Config, Upstream, UpstreamInvalid};
 use crate::crypto::Secret;
 use crate::db::{self, KeyLimits, KeyUpdate};
 use crate::error::{ApiError, ApiResult};
@@ -203,7 +203,7 @@ async fn kutup_link_start(
         return Err(ApiError::NotFound);
     };
     if u.user.kutup_linked {
-        return Err(ApiError::Conflict(LinkRefusal::AlreadyLinked.message()));
+        return Err(link_refused(LinkRefusal::AlreadyLinked));
     }
     let link = Link {
         user_id: u.user.id,
@@ -214,7 +214,10 @@ async fn kutup_link_start(
         .await
         .map_err(|e| {
             tracing::warn!("Kutup sign-in unavailable: {e}");
-            ApiError::Unavailable("the Kutup sign-in service is not reachable")
+            ApiError::unavailable(
+                "kutup_unavailable",
+                "the Kutup sign-in service is not reachable",
+            )
         })?;
     let cookie = oidc_client::state_cookie(&s.state, st.cfg.cookie_secure);
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "url": s.url }))).into_response())
@@ -326,7 +329,7 @@ async fn login(
 ) -> ApiResult<Response> {
     auth::check_origin(&Method::POST, &headers, &st.cfg.allowed_origins)?;
     if st.oidc.as_ref().is_some_and(|o| !o.config().password_login) {
-        return Err(ApiError::Forbidden("sign in with Kutup"));
+        return Err(ApiError::forbidden("password_login_off", "sign in with Kutup"));
     }
     let now = now();
     let (client, username) = (ip.key(), b.username.trim());
@@ -443,7 +446,7 @@ async fn create_admin(
     let hash = auth::hash_password_async(b.password).await?;
     db::create_user(&st.pool, username, &hash, now())
         .await?
-        .ok_or(ApiError::Conflict("username is taken"))?;
+        .ok_or(ApiError::conflict("username_taken", "username is taken"))?;
     Ok(StatusCode::CREATED)
 }
 
@@ -453,7 +456,10 @@ async fn delete_admin(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     if id == me.user.id {
-        return Err(ApiError::Conflict("you cannot delete yourself"));
+        return Err(ApiError::conflict(
+            "cannot_delete_self",
+            "you cannot delete yourself",
+        ));
     }
     if db::delete_user(&st.pool, id).await? {
         Ok(StatusCode::NO_CONTENT)
@@ -480,15 +486,28 @@ async fn admin_link_user(
     }
     let subject = b.subject.trim();
     if subject.is_empty() || subject.chars().count() > 255 || subject.chars().any(char::is_control) {
-        return Err(ApiError::BadRequest("subject: 1-255 characters".into()));
+        return Err(
+            ApiError::bad("subject_invalid", "subject: 1-255 characters").param("max", 255),
+        );
     }
     match db::link_oidc(&st.pool, id, subject).await? {
         Ok(()) => {
             tracing::info!(user_id = id, sub = %subject, admin = %me.user.username, "local user linked to a Kutup account by an admin");
             Ok(StatusCode::NO_CONTENT)
         }
-        Err(LinkRefusal::NoSuchUser) => Err(ApiError::NotFound),
-        Err(why) => Err(ApiError::Conflict(why.message())),
+        Err(why) => Err(link_refused(why)),
+    }
+}
+
+/// A link refused by the sign-in client, as an API error with a code of this app.
+fn link_refused(why: LinkRefusal) -> ApiError {
+    let text = why.message();
+    match why {
+        LinkRefusal::NoSuchUser => ApiError::NotFound,
+        LinkRefusal::AlreadyLinked => ApiError::conflict("kutup_already_linked", text),
+        LinkRefusal::InUse => ApiError::conflict("kutup_in_use", text),
+        LinkRefusal::NotAllowed => ApiError::conflict("kutup_not_allowed", text),
+        LinkRefusal::SessionEnded => ApiError::conflict("kutup_session_ended", text),
     }
 }
 
@@ -528,9 +547,11 @@ fn check_key_name(name: &str) -> ApiResult<()> {
     if ok {
         Ok(())
     } else {
-        Err(ApiError::BadRequest(
-            "key name: 1-64 characters, letters, digits, space, '.', '_' or '-'".into(),
-        ))
+        Err(ApiError::bad(
+            "key_name_invalid",
+            "key name: 1-64 characters, letters, digits, space, '.', '_' or '-'",
+        )
+        .param("max", 64))
     }
 }
 
@@ -546,7 +567,7 @@ fn check_limits(l: &KeyLimits) -> ApiResult<()> {
         l.month_requests,
     ];
     if all.iter().flatten().any(|v| *v < 0) {
-        return Err(ApiError::BadRequest("limits cannot be negative".into()));
+        return Err(ApiError::bad("limits_negative", "limits cannot be negative"));
     }
     Ok(())
 }
@@ -588,8 +609,9 @@ struct CreateKey {
 
 fn check_expiry(t: Option<i64>) -> ApiResult<()> {
     match t {
-        Some(t) if t <= now() => Err(ApiError::BadRequest(
-            "the expiry date must be in the future".into(),
+        Some(t) if t <= now() => Err(ApiError::bad(
+            "expiry_past",
+            "the expiry date must be in the future",
         )),
         _ => Ok(()),
     }
@@ -606,7 +628,7 @@ async fn create_key(
     let (secret, prefix, hash) = new_key();
     let id = db::create_key(&st.pool, name, &hash, &prefix, now(), b.expires_at)
         .await?
-        .ok_or(ApiError::Conflict("a key with this name exists"))?;
+        .ok_or(ApiError::conflict("key_name_taken", "a key with this name exists"))?;
     let key = db::get_key(&st.pool, id).await?.ok_or(ApiError::NotFound)?;
     Ok((
         StatusCode::CREATED,
@@ -656,8 +678,9 @@ async fn update_key(
     if let Some(Some(list)) = &b.allowed_models
         && (list.len() > 1000 || list.iter().any(|m| m.len() > 300 || !m.contains('/')))
     {
-        return Err(ApiError::BadRequest(
-            "allowed models must look like \"upstream/model\" or \"upstream/*\"".into(),
+        return Err(ApiError::bad(
+            "allowed_models_invalid",
+            "allowed models must look like \"upstream/model\" or \"upstream/*\"",
         ));
     }
     let allowed = b
@@ -683,7 +706,7 @@ async fn update_key(
     .await
     .map_err(|e| match &e {
         sqlx::Error::Database(d) if d.is_unique_violation() => {
-            ApiError::Conflict("a key with this name exists")
+            ApiError::conflict("key_name_taken", "a key with this name exists")
         }
         _ => ApiError::from(e),
     })?;
@@ -895,6 +918,18 @@ struct UpstreamBody {
     read_timeout_secs: Option<u64>,
 }
 
+/// An upstream's values refused, as an API error; `name` is the upstream's name.
+fn upstream_invalid(why: UpstreamInvalid, name: &str) -> ApiError {
+    let text = why.text(name);
+    match why {
+        UpstreamInvalid::Name => ApiError::bad("upstream_name_invalid", text).param("max", 48),
+        UpstreamInvalid::BaseUrl => ApiError::bad("upstream_url_invalid", text),
+        UpstreamInvalid::MaxSessions => ApiError::bad("upstream_sessions_invalid", text).param("max", 1000),
+        UpstreamInvalid::OutOfRange => ApiError::bad("upstream_value_out_of_range", text),
+    }
+    .param("name", name)
+}
+
 impl UpstreamBody {
     /// The upstream these values describe, checked.
     fn to_upstream(
@@ -924,7 +959,7 @@ impl UpstreamBody {
             id,
             api_key,
         };
-        u.check().map_err(ApiError::BadRequest)?;
+        u.check().map_err(|e| upstream_invalid(e, &u.name))?;
         Ok(u)
     }
 
@@ -935,7 +970,10 @@ impl UpstreamBody {
             Some(k) => {
                 let k = k.as_deref().map(str::trim).filter(|k| !k.is_empty());
                 if k.is_some_and(|k| k.len() > 4096 || k.chars().any(char::is_control)) {
-                    return Err(ApiError::BadRequest("the API key looks invalid".into()));
+                    return Err(ApiError::bad(
+                        "upstream_key_invalid",
+                        "the API key looks invalid",
+                    ));
                 }
                 Some(k.map(|k| (secret.encrypt(k), crate::crypto::hint(k))))
             }
@@ -974,11 +1012,17 @@ async fn create_upstream(
         .filter(|k| !k.is_empty());
     let mut u = b.to_upstream(&name, None, plain)?;
     if st.upstreams.get(&name).is_some() {
-        return Err(ApiError::Conflict("an upstream with this name exists"));
+        return Err(ApiError::conflict(
+            "upstream_name_taken",
+            "an upstream with this name exists",
+        ));
     }
     let id = db::create_upstream(&st.pool, &write_of(&u, key), now())
         .await?
-        .ok_or(ApiError::Conflict("an upstream with this name exists"))?;
+        .ok_or(ApiError::conflict(
+            "upstream_name_taken",
+            "an upstream with this name exists",
+        ))?;
     u.id = Some(id);
     st.upstreams.upsert(u.clone());
     crate::models::refresh_upstream(&st.http, &st.catalog, &u).await;
@@ -1047,7 +1091,8 @@ async fn release_slot(
     if entry.slots.release(&b.session) {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(ApiError::Conflict(
+        Err(ApiError::conflict(
+            "slot_not_idle",
             "the session is not holding an idle slot",
         ))
     }
@@ -1348,7 +1393,8 @@ mod tests {
         // once linked there is nothing to start
         let r = app.send(Method::POST, "/api/me/kutup-link", Some(&session), None).await;
         assert_eq!(r.status(), StatusCode::CONFLICT);
-        assert_eq!(json_body(r).await["error"], "this user is already linked to a Kutup account");
+        let body = json_body(r).await;
+        assert_eq!((body["error"].as_str(), body["code"].as_str()), (Some("this user is already linked to a Kutup account"), Some("kutup_already_linked")));
 
         // the same account cannot be linked to a second user
         let (_, bob) = app.local_user("bob").await;
@@ -1378,10 +1424,12 @@ mod tests {
         assert_eq!(put(alice, "sub-alice").await.status(), StatusCode::NO_CONTENT, "the same link again is fine");
         let r = put(alice, "sub-other").await;
         assert_eq!(r.status(), StatusCode::CONFLICT);
-        assert_eq!(json_body(r).await["error"], "this user is already linked to a Kutup account");
+        let body = json_body(r).await;
+        assert_eq!((body["error"].as_str(), body["code"].as_str()), (Some("this user is already linked to a Kutup account"), Some("kutup_already_linked")));
         let r = put(bob, "sub-alice").await;
         assert_eq!(r.status(), StatusCode::CONFLICT);
-        assert_eq!(json_body(r).await["error"], "that Kutup account is linked to another user");
+        let body = json_body(r).await;
+        assert_eq!((body["error"].as_str(), body["code"].as_str()), (Some("that Kutup account is linked to another user"), Some("kutup_in_use")));
 
         // the linked account signs in as alice; unlinking ends that session and the sign-in
         let sso = app.sign_in().await.unwrap();
@@ -1412,6 +1460,7 @@ mod tests {
         let (_, session) = app.local_user("alice").await;
         let r = app.send(Method::POST, "/api/me/kutup-link", Some(&session), None).await;
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(json_body(r).await["error"], "the Kutup sign-in service is not reachable");
+        let body = json_body(r).await;
+        assert_eq!((body["error"].as_str(), body["code"].as_str()), (Some("the Kutup sign-in service is not reachable"), Some("kutup_unavailable")));
     }
 }

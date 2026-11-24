@@ -10,7 +10,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from './dropdown-menu'
-import { LocaleToggle } from './locale-toggle'
+import { LanguageSubmenu } from './language-menu'
 import { ThemeToggle } from './theme-toggle'
 
 function initials(name: string): string {
@@ -71,10 +71,7 @@ export function UserMenu({
           <span className="text-sm text-muted-foreground">{t('shell.appearance')}</span>
           <ThemeToggle onChrome={false} />
         </div>
-        <div className="flex items-center justify-between gap-2 px-2 py-1.5">
-          <span className="text-sm text-muted-foreground">{t('shell.language')}</span>
-          <LocaleToggle onChrome={false} />
-        </div>
+        <LanguageSubmenu />
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={onSignOut}>
           <LogOut />
