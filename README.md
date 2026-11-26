@@ -1,4 +1,19 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/gateway-dark.png" />
+  <img src="docs/screenshots/gateway.png" alt="Kutup Home AI Gateway: live slots and usage per key" width="900" />
+</picture>
+
 # kutup-home-ai-gateway
+
+**Virtual API keys, fair session slots and usage tracking in front of your own inference servers.**
+
+![Rust](https://img.shields.io/badge/Rust-1.94-000000?logo=rust) ![React](https://img.shields.io/badge/React-18-61DAFB?logo=react) ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6?logo=typescript) ![SQLite](https://img.shields.io/badge/SQLite-embedded-003B57?logo=sqlite) ![License](https://img.shields.io/badge/License-AGPL--3.0--only-green)
+
+</div>
+
+---
 
 An OpenAI-compatible gateway that sits in front of self-hosted inference servers (vLLM,
 llama.cpp, or any other server with an OpenAI-style `/v1` API). Clients get **virtual API
@@ -13,9 +28,9 @@ It is part of **Kutup Home**, a set of self-hosted apps for the home by the auth
 none of the others. If you run kutup-home-account (or any OpenID Connect provider), admins
 can sign in through it; otherwise they sign in with a passphrase.
 
-**Status:** early (0.1.x). It runs the author's home setup every day, with a handful of
-clients and at most a few parallel requests. It has not been load-tested or independently
-audited; the configuration and the admin API may still change between versions.
+> **Status:** early (0.1.x). It runs the author's home setup every day, with a handful of
+> clients and at most a few parallel requests. It has not been load-tested or independently
+> audited; the configuration and the admin API may still change between versions.
 
 > **Names.** The repository is `kutup-home-ai-gateway`. The program, its systemd unit, its
 > directories and its environment variable are still called `kutup-ai-gateway`
@@ -127,7 +142,7 @@ the upstreams).
   compiler (for the bundled SQLite).
 - To build the admin UI: Node.js **22 or newer** and pnpm (built and tested with pnpm 12;
   `corepack enable` provides it).
-- In production: a reverse proxy that terminates TLS (the gateway speaks plain HTTP/1.1).
+- In production: the [koru](https://github.com/koru-project/koru) reverse proxy, which terminates TLS (the gateway speaks plain HTTP/1.1).
 
 ## Build
 
@@ -190,8 +205,21 @@ prepared as comments in the unit file.
 
 ### Running it safely
 
-- Put a TLS-terminating reverse proxy in front and keep `cookie_secure = true`. Bind the
-  gateway to localhost or a private interface (`listen`).
+- Put the reverse proxy in front and keep `cookie_secure = true`. Bind the gateway to
+  localhost or a private interface (`listen`). The supported proxy is koru:
+
+  ```toml
+  [[site]]
+  hosts = ["llm.example.com"]
+  upstreams = ["http://127.0.0.1:8095"]
+  read_timeout_secs = 600     # long prompts take a while before the first token
+
+  # the OpenAI-compatible API: prompts are full of code, HTML and quoted attack text,
+  # so the firewall would only produce false alarms here; the admin UI stays inspected
+  [[site.route]]
+  path = "/v1/*"
+  mode = "off"
+  ```
 - If the proxy is on another address than the clients, list it in `trusted_proxies`, so
   failed sign-ins are counted per real client and not per proxy. The proxy must set or
   append `X-Forwarded-For`.
@@ -403,4 +431,4 @@ Security problems: see [SECURITY.md](SECURITY.md).
 
 **AGPL-3.0-only** — Copyright (c) 2026 Alperen Albayrak. See [LICENSE](LICENSE).
 
-The Kutup name and logo are not granted by the AGPL; see [TRADEMARK.md](https://github.com/kutupbt/kutup/blob/main/TRADEMARK.md) in the main repository.
+The Kutup names and the three-diamond mark are not granted by the AGPL; see [TRADEMARK.md](TRADEMARK.md).
