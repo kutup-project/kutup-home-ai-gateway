@@ -1035,7 +1035,7 @@ dependencies = [
 [[package]]
 name = "kutup-home-oidc-client"
 version = "0.1.0"
-source = "git+https://github.com/kutupbt/kutup-home-oidc-client?rev=7e553db9d5cec509e19b13860901bdd0c21f7868#7e553db9d5cec509e19b13860901bdd0c21f7868"
+source = "git+https://github.com/kutupbt/kutup-home-oidc-client?rev=c584a390e51b0c2112b5a77d32970d6fe706cd1f#c584a390e51b0c2112b5a77d32970d6fe706cd1f"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",

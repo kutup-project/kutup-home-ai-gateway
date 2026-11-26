@@ -8,7 +8,7 @@ rust-version = "1.94"
 publish = false
 
 [dependencies]
-kutup-home-oidc-client = { git = "https://github.com/kutupbt/kutup-home-oidc-client", rev = "7e553db9d5cec509e19b13860901bdd0c21f7868" }
+kutup-home-oidc-client = { git = "https://github.com/kutupbt/kutup-home-oidc-client", rev = "c584a390e51b0c2112b5a77d32970d6fe706cd1f" }
 anyhow = "1"
 argon2 = "0.5"
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -33,7 +33,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chacha20poly1305 = "0.10"
 
 [dev-dependencies]
-kutup-home-oidc-client = { git = "https://github.com/kutupbt/kutup-home-oidc-client", rev = "7e553db9d5cec509e19b13860901bdd0c21f7868", features = ["test-util"] }
+kutup-home-oidc-client = { git = "https://github.com/kutupbt/kutup-home-oidc-client", rev = "c584a390e51b0c2112b5a77d32970d6fe706cd1f", features = ["test-util"] }
 
 [profile.release]
 lto = "thin"
