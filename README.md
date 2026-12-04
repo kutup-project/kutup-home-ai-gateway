@@ -24,7 +24,7 @@ live slots, usage, keys and the request log. It is one static binary, one SQLite
 folder of static files.
 
 It is part of **Kutup Home**, a set of self-hosted apps for the home by the author of
-[Kutup](https://github.com/kutupbt/kutup). Each app can be used on its own; this one needs
+[Kutup](https://github.com/kutup-project/kutup). Each app can be used on its own; this one needs
 none of the others. If you run kutup-home-account (or any OpenID Connect provider), admins
 can sign in through it; otherwise they sign in with a passphrase.
 
@@ -38,7 +38,7 @@ can sign in through it; otherwise they sign in with a passphrase.
 > `KUTUP_AI_GATEWAY_CONFIG`). That is intended: existing installations keep working.
 
 - **Gateway** (`src/`): Rust — axum, tokio, sqlx (SQLite), reqwest. The OpenID Connect
-  client is the crate [kutup-home-oidc-client](https://github.com/kutupbt/kutup-home-oidc-client),
+  client is the crate [kutup-home-oidc-client](https://github.com/kutup-project/kutup-home-oidc-client),
   shared with the other Kutup Home apps.
 - **Admin UI** (`web/`): React, TypeScript, Vite; English and Turkish.
 
