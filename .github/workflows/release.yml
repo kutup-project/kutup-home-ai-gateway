@@ -1,56 +1,138 @@
-# A tag vX.Y.Z (matching Cargo.toml's version) publishes a release with, per architecture,
-# kutup-ai-gateway-linux-<arch>.tar.gz and its .sha256. install.sh downloads these.
+# A tag vX.Y.Z (matching Cargo.toml's version) builds the gateway and its admin UI for x86_64
+# and aarch64 and publishes:
+#   - the release: kutup-ai-gateway-linux-<arch>.tar.gz and its .sha256 (install.sh uses these)
+#   - the image ghcr.io/kutup-project/kutup-home-ai-gateway:<version> (and :latest), for
+#     linux/amd64 and linux/arm64, made from the same files (deploy/release.Dockerfile)
+# A tag with a hyphen (v0.2.0-rc.1) is a pre-release and does not move :latest.
 name: release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]*']
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  draft:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Tag matches Cargo.toml
-        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)" = "$GITHUB_REF_NAME"
-      - name: Draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "kutup-ai-gateway $GITHUB_REF_NAME" \
-            --notes "Install or upgrade: see [Install](https://github.com/$GITHUB_REPOSITORY#install) in the README."
-
   build:
-    needs: draft
     strategy:
       matrix:
         include:
           - arch: x86_64
+            docker: amd64
             runner: ubuntu-24.04
           - arch: aarch64
+            docker: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - name: The tag matches the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+          grep -q "image: ghcr.io/kutup-project/kutup-home-ai-gateway:$version" deploy/compose/compose.yaml \
+            || { echo "::error::deploy/compose/compose.yaml does not use the image of $version"; exit 1; }
       - name: Build
-        run: sh scripts/build-dist.sh . dist/kutup-ai-gateway
-      - name: Upload
-        env:
-          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/build-dist.sh . dist/${{ matrix.docker }}
+      - name: Archive
         run: |
           asset=kutup-ai-gateway-linux-${{ matrix.arch }}.tar.gz
-          tar -C dist --owner=0 --group=0 -czf "$asset" kutup-ai-gateway
-          sha256sum "$asset" > "$asset.sha256"
-          gh release upload "$GITHUB_REF_NAME" "$asset" "$asset.sha256"
+          mkdir -p release stage
+          cp -r dist/${{ matrix.docker }} stage/kutup-ai-gateway
+          tar -C stage --owner=0 --group=0 -czf "release/$asset" kutup-ai-gateway
+          (cd release && sha256sum "$asset" > "$asset.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.docker }}
+          path: |
+            dist/
+            release/
+          if-no-files-found: error
+          retention-days: 7
 
-  publish:
+  images:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
     steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tags
+        id: tags
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          tags="$image:$version"
+          case $version in *-*) ;; *) tags="$tags,$image:latest" ;; esac
+          { echo "tags=$tags"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/release.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=kutup-ai-gateway
+            org.opencontainers.image.description=OpenAI-compatible LLM gateway: virtual keys, session slots with a fair queue, usage log, admin UI
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.tags.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+
+  release:
+    needs: [build, images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          pre=
+          case $version in *-*) pre=--prerelease ;; esac
+          cat > notes.md <<EOF
+          Install or upgrade on Linux with systemd (checks the SHA-256):
+
+          \`\`\`
+          curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sudo sh
+          \`\`\`
+
+          Container image, for linux/amd64 and linux/arm64 (see deploy/compose/compose.yaml):
+
+          \`\`\`
+          docker pull $image:$version
+          \`\`\`
+          EOF
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" $pre --verify-tag \
+            --title "kutup-ai-gateway $version" --notes-file notes.md --generate-notes \
+            release/*.tar.gz release/*.sha256

@@ -1,0 +1,21 @@
+# kutup-ai-gateway with Docker Compose. Next to this file, a config.toml made from
+# config.example.toml (also in the image: /usr/share/doc/kutup-ai-gateway/): its paths and
+# listen address already fit the image; set allowed_origins and the [[upstream]]. Then:
+#   docker compose up -d
+#   docker compose exec gateway kutup-ai-gateway create-admin alice
+# Put koru (https://github.com/koru-project/koru) in front for HTTPS.
+services:
+  gateway:
+    image: ghcr.io/kutup-project/kutup-home-ai-gateway:0.1.1
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8095:8095"
+    volumes:
+      - ./config.toml:/etc/kutup-ai-gateway/config.toml:ro
+      - data:/var/lib/kutup-ai-gateway
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+volumes:
+  data:

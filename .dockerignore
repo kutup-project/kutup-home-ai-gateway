@@ -1,0 +1,10 @@
+.git
+target
+target-musl
+web/node_modules
+web/dist
+*.db
+*.db-shm
+*.db-wal
+/config.toml
+.pnpm-store

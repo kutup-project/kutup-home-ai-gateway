@@ -1,6 +1,6 @@
 [package]
 name = "kutup-ai-gateway"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "OpenAI-compatible LLM gateway: virtual keys, session slots with a fair queue, usage log, admin UI"
 license = "AGPL-3.0-only"

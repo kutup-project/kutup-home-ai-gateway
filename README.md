@@ -236,6 +236,25 @@ The systemd unit runs the service as a throwaway user (`DynamicUser=yes`); syste
 `EnvironmentFile`, and the OIDC client secret is best passed with `LoadCredential`; both are
 prepared as comments in the unit file.
 
+### Docker
+
+Images for linux/amd64 and linux/arm64 are published with each release:
+`ghcr.io/kutup-project/kutup-home-ai-gateway:<version>` (and `:latest`). They are distroless and
+run unprivileged; the configuration is mounted at `/etc/kutup-ai-gateway/config.toml` and the
+database lives in the volume `/var/lib/kutup-ai-gateway`. The paths in `config.example.toml`
+already fit the image. With [`deploy/compose/compose.yaml`](deploy/compose/compose.yaml):
+
+```sh
+mkdir kutup-ai-gateway && cd kutup-ai-gateway
+curl -fsSLO https://raw.githubusercontent.com/kutup-project/kutup-home-ai-gateway/main/deploy/compose/compose.yaml
+curl -fsSL -o config.toml https://raw.githubusercontent.com/kutup-project/kutup-home-ai-gateway/main/config.example.toml
+"${EDITOR:-vi}" config.toml        # allowed_origins and the upstream
+docker compose up -d
+docker compose exec gateway kutup-ai-gateway create-admin alice
+```
+
+`docker build -t kutup-ai-gateway .` builds the same image from source.
+
 ### Running it safely
 
 - Put the reverse proxy in front and keep `cookie_secure = true`. Bind the gateway to

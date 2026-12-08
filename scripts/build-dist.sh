@@ -18,7 +18,7 @@ out=$2
 docker run --rm -v "$src":/src -w /src/web node:22-alpine sh -c '
   set -e
   npm install -g pnpm@12 >/dev/null 2>&1
-  pnpm install --frozen-lockfile
+  pnpm install --frozen-lockfile --store-dir /tmp/pnpm-store
   pnpm build
 '
 docker run --rm -v "$src":/src -w /src -e CARGO_TARGET_DIR=/src/target-musl rust:1-alpine sh -c '
