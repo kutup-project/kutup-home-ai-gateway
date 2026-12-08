@@ -1,0 +1,56 @@
+# A tag vX.Y.Z (matching Cargo.toml's version) publishes a release with, per architecture,
+# kutup-ai-gateway-linux-<arch>.tar.gz and its .sha256. install.sh downloads these.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches Cargo.toml
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)" = "$GITHUB_REF_NAME"
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "kutup-ai-gateway $GITHUB_REF_NAME" \
+            --notes "Install or upgrade: see [Install](https://github.com/$GITHUB_REPOSITORY#install) in the README."
+
+  build:
+    needs: draft
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: sh scripts/build-dist.sh . dist/kutup-ai-gateway
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset=kutup-ai-gateway-linux-${{ matrix.arch }}.tar.gz
+          tar -C dist --owner=0 --group=0 -czf "$asset" kutup-ai-gateway
+          sha256sum "$asset" > "$asset.sha256"
+          gh release upload "$GITHUB_REF_NAME" "$asset" "$asset.sha256"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest

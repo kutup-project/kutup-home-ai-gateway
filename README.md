@@ -146,6 +146,10 @@ the upstreams).
 
 ## Build
 
+`scripts/build-dist.sh . dist` builds both parts in Docker (static, musl) and collects
+everything an installation needs in `dist/`; the release workflow and `install.sh` use it.
+Without it:
+
 ```sh
 # admin UI -> web/dist/
 pnpm -C web install --frozen-lockfile
@@ -170,7 +174,36 @@ the binary is then `target/x86_64-unknown-linux-musl/release/kutup-ai-gateway`.)
 
 ## Install
 
-As root, with the binary path from the build step you used:
+On Linux with systemd (x86-64 or ARM64), as root. The latest release, a static binary and the
+admin UI, checked against its SHA-256:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kutup-project/kutup-home-ai-gateway/main/install.sh | sudo sh
+```
+
+Or from a clone, which builds the checked-out commit in Docker (nothing else is needed):
+
+```sh
+git clone https://github.com/kutup-project/kutup-home-ai-gateway
+cd kutup-home-ai-gateway
+sudo ./install.sh                 # sudo ./install.sh --release   installs the latest release instead
+```
+
+A first install puts the files in place and enables the service without starting it. Then:
+
+```sh
+"${EDITOR:-vi}" /etc/kutup-ai-gateway/config.toml     # at least allowed_origins and the upstream
+systemctl start kutup-ai-gateway
+kutup-ai-gateway create-admin alice        # asks for a passphrase (at least 12 characters)
+```
+
+Running the installer again upgrades: it stops the service (requests in progress finish
+first), backs up the database to `/var/backups/kutup-ai-gateway/`, replaces the program and
+the admin UI, and starts the service again. It never overwrites `config.toml` or the unit
+file; the shipped versions are kept in `/usr/local/share/kutup-ai-gateway/` for comparison.
+A specific release: `... | sudo sh -s -- --release v0.1.0`.
+
+By hand, with the binary path from the [build](#build) step you used:
 
 ```sh
 install -m 755 target-musl/release/kutup-ai-gateway /usr/local/bin/kutup-ai-gateway
@@ -179,10 +212,10 @@ cp -r web/dist /usr/local/share/kutup-ai-gateway/web
 install -d /etc/kutup-ai-gateway
 install -m 644 config.example.toml /etc/kutup-ai-gateway/config.toml
 install -m 644 deploy/kutup-ai-gateway.service /etc/systemd/system/
-"${EDITOR:-vi}" /etc/kutup-ai-gateway/config.toml     # at least allowed_origins and the upstream
+"${EDITOR:-vi}" /etc/kutup-ai-gateway/config.toml
 systemctl daemon-reload
 systemctl enable --now kutup-ai-gateway
-kutup-ai-gateway create-admin alice        # asks for a passphrase (at least 12 characters)
+kutup-ai-gateway create-admin alice
 ```
 
 `allowed_origins` must be set; the `[[upstream]]` block can be adjusted, or removed and the
@@ -355,8 +388,8 @@ Failed passphrase sign-ins are limited to 10 per 15 minutes per client address, 
   the service runs, or stop the service and copy the `.db` file. Without `secret.key` the
   endpoint API keys stored in the database cannot be read and must be entered again.
 - **Restore**: stop the service, put the files back, start it.
-- **Upgrade**: build the new version, replace the binary and the `web` directory, restart
-  the service. Database migrations run automatically at start and cannot be undone by an
+- **Upgrade**: run `install.sh` again (see [Install](#install)); by hand, build the new
+  version, replace the binary and the `web` directory, restart the service. Database migrations run automatically at start and cannot be undone by an
   older binary, so back up the database first. New configuration keys have defaults.
 - **Upgrading from the first public commit**: (1) a provider account is no longer linked
   to a local user of the same name at sign-in; link such users once (see `[oidc]` above).
