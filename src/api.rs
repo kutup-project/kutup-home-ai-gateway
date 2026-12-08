@@ -46,12 +46,14 @@ impl AppState {
 }
 
 pub fn router(st: AppState) -> Router {
-    // the OpenAI-compatible API (virtual keys)
+    // the OpenAI- and Anthropic-compatible APIs (virtual keys)
     let v1 = Router::new()
         .route("/models", get(proxy::list_models))
         .route("/chat/completions", post(proxy::chat_completions))
         .route("/completions", post(proxy::completions))
         .route("/embeddings", post(proxy::embeddings))
+        .route("/messages", post(proxy::messages))
+        .route("/messages/count_tokens", post(proxy::messages_count_tokens))
         .fallback(|| async {
             proxy::oai_error(
                 StatusCode::NOT_FOUND,

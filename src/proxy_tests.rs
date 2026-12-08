@@ -91,7 +91,9 @@ async fn gateway(settings: &str, upstream_settings: &str) -> Gateway {
     tokio::spawn(async move {
         let app = Router::new()
             .route("/v1/chat/completions", post(upstream))
-            .route("/v1/embeddings", post(upstream));
+            .route("/v1/embeddings", post(upstream))
+            .route("/v1/messages", post(anthropic_upstream))
+            .route("/v1/messages/count_tokens", post(anthropic_count_tokens));
         axum::serve(listener, app).await.unwrap();
     });
     let cfg = crate::config::parse(&format!(
@@ -440,5 +442,141 @@ async fn an_oversized_upstream_response_is_refused() {
     assert_eq!(body["error"]["message"], "upstream response too large");
     let row = &g.logs(1).await[0];
     assert_eq!((row.status, row.error.as_deref()), (502, Some("upstream response too large")));
+    g.idle().await;
+}
+
+async fn anthropic_upstream(headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+    let version = headers
+        .get("anthropic-version")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if version != "2023-06-01" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "type": "invalid_request_error", "message": "missing anthropic-version" } })),
+        )
+            .into_response();
+    }
+    assert!(
+        body.get("stream_options").is_none(),
+        "Anthropic /v1/messages must not receive OpenAI stream_options"
+    );
+    if body["stream"].as_bool().unwrap_or(false) {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":14,\"output_tokens\":0}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(sse))
+            .unwrap();
+    }
+    Json(json!({
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": body["model"],
+        "content": [{ "type": "text", "text": "pong" }],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 11, "output_tokens": 3 }
+    }))
+    .into_response()
+}
+
+async fn anthropic_count_tokens(Json(_body): Json<Value>) -> Response {
+    Json(json!({ "input_tokens": 42 })).into_response()
+}
+
+#[tokio::test]
+async fn anthropic_messages_non_streaming_streaming_and_count_tokens() {
+    use axum::body::to_bytes;
+    use tower::ServiceExt as _;
+    let g = gateway("", "").await;
+
+    // 1. Non-streaming with x-api-key + anthropic-version
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("x-api-key", KEY)
+        .header("anthropic-version", "2023-06-01")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "local/Qwen4-35B-A3B",
+                "max_tokens": 32,
+                "messages": [{ "role": "user", "content": "ping" }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = g.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(body["content"][0]["text"], "pong");
+    assert_eq!(body["model"], "Qwen4-35B-A3B");
+
+    // 2. Streaming SSE
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("x-api-key", KEY)
+        .header("anthropic-version", "2023-06-01")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "local/Qwen4-35B-A3B",
+                "max_tokens": 32,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hi" }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = g.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sse = String::from_utf8(to_bytes(resp.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    assert!(sse.contains("message_delta") && sse.contains("hello"));
+
+    // 3. /v1/messages/count_tokens
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages/count_tokens")
+        .header("x-api-key", KEY)
+        .header("anthropic-version", "2023-06-01")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "local/Qwen4-35B-A3B",
+                "messages": [{ "role": "user", "content": "count me" }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = g.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ct: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(ct["input_tokens"], 42);
+
+    let logs = g.logs(3).await;
+    let by_ep = |ep: &str, stream: bool| {
+        logs.iter()
+            .find(|r| r.endpoint == ep && r.stream == stream)
+            .expect("missing log row")
+    };
+    let r_non = by_ep("messages", false);
+    assert_eq!((r_non.prompt_tokens, r_non.completion_tokens, r_non.usage_estimated), (Some(11), Some(3), false));
+    let r_str = by_ep("messages", true);
+    assert_eq!((r_str.prompt_tokens, r_str.completion_tokens, r_str.usage_estimated), (Some(14), Some(5), false));
+    let r_cnt = by_ep("messages/count_tokens", false);
+    assert_eq!((r_cnt.prompt_tokens, r_cnt.completion_tokens, r_cnt.usage_estimated), (Some(42), None, false));
     g.idle().await;
 }

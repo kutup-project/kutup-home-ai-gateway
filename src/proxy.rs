@@ -1,5 +1,5 @@
-//! The OpenAI-compatible proxy: /v1/chat/completions, /v1/completions,
-//! /v1/embeddings and /v1/models.
+//! The OpenAI- and Anthropic-compatible proxy: /v1/chat/completions, /v1/completions,
+//! /v1/embeddings, /v1/messages, /v1/messages/count_tokens and /v1/models.
 //!
 //! A request is authorized by its virtual key (before its body is read), routed by the
 //! "upstream/model" name, checked against the key's limits (which reserves its share, see
@@ -177,6 +177,32 @@ pub async fn embeddings(
     proxy(st, key, headers, body, "embeddings").await
 }
 
+pub async fn messages(
+    st: State<AppState>,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    proxy(st, key, headers, body, "messages").await
+}
+
+pub async fn messages_count_tokens(
+    st: State<AppState>,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    proxy(st, key, headers, body, "messages/count_tokens").await
+}
+
+fn is_anthropic(endpoint: &str) -> bool {
+    endpoint == "messages" || endpoint == "messages/count_tokens"
+}
+
+fn no_completion(endpoint: &str) -> bool {
+    endpoint == "embeddings" || endpoint == "messages/count_tokens"
+}
+
 /// How a request ended.
 struct Outcome {
     status: u16,
@@ -254,7 +280,7 @@ impl Ctx {
                 prompt = Some(self.est_prompt);
                 log.usage_estimated = true;
             }
-            if completion.is_none() && log.endpoint != "embeddings" {
+            if completion.is_none() && !no_completion(&log.endpoint) {
                 completion = Some(estimate_tokens(o.out_bytes));
                 log.usage_estimated = true;
             }
@@ -407,10 +433,25 @@ async fn proxy(
         );
     }
     req["model"] = Value::String(model.clone());
-    let stream = req["stream"].as_bool().unwrap_or(false) && endpoint != "embeddings";
-    if stream && let Err(e) = include_usage(&mut req) {
+    let stream = req["stream"].as_bool().unwrap_or(false) && !no_completion(endpoint);
+    if stream && !is_anthropic(endpoint)
+        && let Err(e) = include_usage(&mut req)
+    {
         return bad_request(e);
     }
+    let extra_headers: Vec<(String, String)> = if is_anthropic(endpoint) {
+        ["anthropic-version", "anthropic-beta"]
+            .into_iter()
+            .filter_map(|name| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| (name.to_string(), v.to_string()))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let session_label = headers
         .get("x-session-id")
         .and_then(|v| v.to_str().ok())
@@ -469,7 +510,10 @@ async fn proxy(
             endpoint: endpoint.into(),
             stream,
             session: Some(session.clone()),
-            end_user: req["user"].as_str().map(|u| u.chars().take(128).collect()),
+            end_user: req["user"]
+                .as_str()
+                .or_else(|| req["metadata"]["user_id"].as_str())
+                .map(|u| u.chars().take(128).collect()),
             started_at: crate::now_ms(),
             ..Default::default()
         },
@@ -520,7 +564,7 @@ async fn proxy(
                         Ok(l) => l,
                         Err(WaitError::Timeout) => {
                             let msg = "timed out waiting for a free slot";
-                            let _ = send_client(&tx, sse_error(msg), send_timeout).await;
+                            let _ = send_client(&tx, sse_error(endpoint, msg), send_timeout).await;
                             ctx.finish(Outcome::failed(429, msg));
                             return;
                         }
@@ -531,7 +575,7 @@ async fn proxy(
                     }
                 }
             };
-            stream_upstream(upstream, endpoint, body, lease, ctx, tx, send_timeout).await;
+            stream_upstream(upstream, endpoint, extra_headers, body, lease, ctx, tx, send_timeout).await;
         });
         return Response::builder()
             .status(StatusCode::OK)
@@ -571,7 +615,7 @@ async fn proxy(
         }
     };
     ctx.forwarded = true;
-    let resp = match send(&st, &upstream, endpoint, body).await {
+    let resp = match send(&st, &upstream, endpoint, &extra_headers, body).await {
         Ok(r) => r,
         Err(e) => {
             drop(lease);
@@ -596,8 +640,13 @@ async fn proxy(
     drop(lease);
     let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let usage = (
-        parsed["usage"]["prompt_tokens"].as_i64(),
-        parsed["usage"]["completion_tokens"].as_i64(),
+        parsed["usage"]["prompt_tokens"]
+            .as_i64()
+            .or_else(|| parsed["usage"]["input_tokens"].as_i64())
+            .or_else(|| parsed["input_tokens"].as_i64()),
+        parsed["usage"]["completion_tokens"]
+            .as_i64()
+            .or_else(|| parsed["usage"]["output_tokens"].as_i64()),
     );
     let error = (!status.is_success()).then(|| error_text(&parsed, &bytes));
     let mut out_bytes = 0;
@@ -668,6 +717,7 @@ async fn send(
     st: &AppState,
     upstream: &crate::config::Upstream,
     endpoint: &str,
+    extra_headers: &[(String, String)],
     body: Vec<u8>,
 ) -> Result<reqwest::Response, String> {
     let mut req = st
@@ -679,6 +729,9 @@ async fn send(
         .header(header::CONTENT_TYPE, "application/json")
         .timeout(Duration::from_secs(upstream.read_timeout_secs.max(30) * 4))
         .body(body);
+    for (k, v) in extra_headers {
+        req = req.header(k, v);
+    }
     if let Some(k) = crate::models::api_key(upstream) {
         req = req.bearer_auth(k);
     }
@@ -699,6 +752,7 @@ async fn send(
 async fn stream_upstream(
     upstream: crate::config::Upstream,
     endpoint: &'static str,
+    extra_headers: Vec<(String, String)>,
     body: Vec<u8>,
     lease: Lease,
     mut ctx: Ctx,
@@ -708,7 +762,7 @@ async fn stream_upstream(
     let st = ctx.st.clone();
     ctx.forwarded = true;
     let resp = tokio::select! {
-        r = send(&st, &upstream, endpoint, body) => r,
+        r = send(&st, &upstream, endpoint, &extra_headers, body) => r,
         _ = tx.closed() => {
             drop(lease);
             ctx.finish(Outcome::failed(200, CLIENT_GONE));
@@ -719,7 +773,7 @@ async fn stream_upstream(
         Ok(r) => r,
         Err(e) => {
             drop(lease);
-            let _ = send_client(&tx, sse_error(&e), send_timeout).await;
+            let _ = send_client(&tx, sse_error(endpoint, &e), send_timeout).await;
             ctx.finish(Outcome::failed(502, e));
             return;
         }
@@ -730,7 +784,7 @@ async fn stream_upstream(
         drop(lease);
         let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let msg = error_text(&parsed, &bytes);
-        let _ = send_client(&tx, sse_error(&msg), send_timeout).await;
+        let _ = send_client(&tx, sse_error(endpoint, &msg), send_timeout).await;
         ctx.finish(Outcome::failed(status.as_u16(), msg));
         return;
     }
@@ -776,7 +830,7 @@ async fn stream_upstream(
             }
             Ok(Some(Err(_))) => {
                 upstream_error = Some("upstream stream interrupted");
-                let _ = send_client(&tx, sse_error("upstream stream interrupted"), send_timeout).await;
+                let _ = send_client(&tx, sse_error(endpoint, "upstream stream interrupted"), send_timeout).await;
                 break;
             }
             Ok(None) => break,
@@ -800,7 +854,11 @@ async fn stream_upstream(
     });
 }
 
-fn sse_error(message: &str) -> Bytes {
+fn sse_error(endpoint: &str, message: &str) -> Bytes {
+    if is_anthropic(endpoint) {
+        let body = json!({ "type": "error", "error": { "type": "api_error", "message": message } });
+        return Bytes::from(format!("event: error\ndata: {body}\n\n"));
+    }
     let body = json!({ "error": { "message": message, "type": "upstream_error" } });
     Bytes::from(format!("data: {body}\n\ndata: [DONE]\n\n"))
 }
@@ -869,6 +927,21 @@ impl UsageScanner {
         ) {
             self.prompt = Some(p);
             self.completion = Some(c);
+        } else {
+            // Anthropic SSE: message_start carries message.usage.input_tokens;
+            // message_delta carries usage.output_tokens (and optionally input_tokens).
+            if let Some(p) = v["message"]["usage"]["input_tokens"]
+                .as_i64()
+                .or_else(|| v["usage"]["input_tokens"].as_i64())
+            {
+                self.prompt = Some(p);
+            }
+            if let Some(c) = v["usage"]["output_tokens"]
+                .as_i64()
+                .or_else(|| v["message"]["usage"]["output_tokens"].as_i64())
+            {
+                self.completion = Some(c);
+            }
         }
     }
 
@@ -893,6 +966,8 @@ impl UsageScanner {
             b"\"reasoning_content\":\"",
             b"\"reasoning\":\"",
             b"\"text\":\"",
+            b"\"thinking\":\"",
+            b"\"partial_json\":\"",
         ]
         .iter()
         .any(|pat| {
@@ -907,25 +982,28 @@ impl UsageScanner {
 /// Bytes of generated text in one streamed chunk (all choices).
 fn chunk_output_bytes(v: &Value) -> usize {
     let len = |v: &Value| v.as_str().map_or(0, str::len);
-    v["choices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|choice| {
-            let delta = &choice["delta"];
-            let tools: usize = delta["tool_calls"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|tc| len(&tc["function"]["name"]) + len(&tc["function"]["arguments"]))
-                .sum();
-            len(&delta["content"])
-                + len(&choice["text"])
-                + len(&delta["reasoning_content"])
-                + len(&delta["reasoning"])
-                + tools
-        })
-        .sum()
+    if let Some(choices) = v["choices"].as_array() {
+        return choices
+            .iter()
+            .map(|choice| {
+                let delta = &choice["delta"];
+                let tools: usize = delta["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|tc| len(&tc["function"]["name"]) + len(&tc["function"]["arguments"]))
+                    .sum();
+                len(&delta["content"])
+                    + len(&choice["text"])
+                    + len(&delta["reasoning_content"])
+                    + len(&delta["reasoning"])
+                    + tools
+            })
+            .sum();
+    }
+    // Anthropic SSE delta (content_block_delta)
+    let delta = &v["delta"];
+    len(&delta["text"]) + len(&delta["thinking"]) + len(&delta["partial_json"])
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
@@ -977,9 +1055,43 @@ impl Collected {
                 .sum::<usize>()
     }
 
-    /// One streamed chunk (chat `delta` or completions `text`).
+    /// One streamed chunk (OpenAI chat/completions or Anthropic SSE events).
     fn push_chunk(&mut self, v: &Value) {
         let Some(choice) = v["choices"].get(0) else {
+            // Anthropic SSE events
+            match v["type"].as_str() {
+                Some("content_block_start") => {
+                    let cb = &v["content_block"];
+                    if cb["type"].as_str() == Some("tool_use")
+                        && self.tool_calls.len() < MAX_TOOL_CALLS
+                    {
+                        let name = cb["name"].as_str().unwrap_or("");
+                        self.tool_calls.push(ToolCall {
+                            name: cap(name, 256).0,
+                            arguments: String::new(),
+                        });
+                    }
+                }
+                Some("content_block_delta") => {
+                    let delta = &v["delta"];
+                    if let Some(t) = delta["text"].as_str() {
+                        self.truncated |= append(&mut self.text, t, self.limit);
+                    }
+                    if let Some(r) = delta["thinking"].as_str() {
+                        self.truncated |= append(&mut self.reasoning, r, self.limit);
+                    }
+                    if let Some(a) = delta["partial_json"].as_str()
+                        && let Some(slot) = self.tool_calls.last_mut()
+                    {
+                        let room = self.limit.saturating_sub(self.tool_bytes);
+                        let (part, cut) = cap(a, room);
+                        self.tool_bytes += part.len();
+                        slot.arguments.push_str(&part);
+                        self.truncated |= cut;
+                    }
+                }
+                _ => {}
+            }
             return;
         };
         let delta = &choice["delta"];
@@ -1026,8 +1138,35 @@ impl Collected {
         }
     }
 
-    /// A non-streamed response body.
+    /// A non-streamed response body (OpenAI or Anthropic Messages).
     fn from_response(v: &Value) -> Self {
+        if v["choices"].is_null()
+            && let Some(blocks) = v["content"].as_array()
+        {
+            let mut out = Collected::default();
+            for b in blocks {
+                match b["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = b["text"].as_str() {
+                            out.text.push_str(t);
+                        }
+                    }
+                    Some("thinking") => {
+                        if let Some(r) = b["thinking"].as_str() {
+                            out.reasoning.push_str(r);
+                        }
+                    }
+                    Some("tool_use") if out.tool_calls.len() < MAX_TOOL_CALLS => {
+                        out.tool_calls.push(ToolCall {
+                            name: b["name"].as_str().unwrap_or("").to_string(),
+                            arguments: serde_json::to_string(&b["input"]).unwrap_or_default(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            return out;
+        }
         let choice = &v["choices"][0];
         let msg = &choice["message"];
         let text = |v: &Value| match v {
