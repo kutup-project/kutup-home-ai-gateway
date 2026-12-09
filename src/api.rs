@@ -782,8 +782,10 @@ async fn dashboard(_a: AdminUser, State(st): State<AppState>) -> ApiResult<Json<
     let week = now - 7 * 86_400_000;
     Ok(Json(json!({
         "slots": st.upstreams.list().iter().map(|e| e.slots.status()).collect::<Vec<_>>(),
+        "totals_24h": db::usage_totals_since(&st.pool, day).await?,
         "by_key_24h": db::usage_by_key(&st.pool, day).await?,
         "by_model_24h": db::usage_by_model(&st.pool, day).await?,
+        "by_key_model_24h": db::usage_by_key_model(&st.pool, day).await?,
         "by_key_7d": db::usage_by_key(&st.pool, week).await?,
         "recent_errors": db::logs(&st.pool, None, true, None, 5).await?,
     })))

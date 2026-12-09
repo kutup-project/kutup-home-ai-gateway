@@ -133,6 +133,9 @@ export interface UsageRow {
   prompt_tokens: number
   completion_tokens: number
   avg_latency_ms: number | null
+  avg_ttft_ms: number | null
+  prefill_tps: number | null
+  decode_tps: number | null
 }
 
 export interface HeldSlot {
@@ -160,8 +163,10 @@ export interface SlotStatus {
 
 export interface Dashboard {
   slots: SlotStatus[]
+  totals_24h: UsageRow
   by_key_24h: UsageRow[]
   by_model_24h: UsageRow[]
+  by_key_model_24h: UsageRow[]
   by_key_7d: UsageRow[]
   recent_errors: LogRow[]
 }

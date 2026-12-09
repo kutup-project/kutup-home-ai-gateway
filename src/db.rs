@@ -737,7 +737,7 @@ pub async fn key_usage(pool: &SqlitePool, key_id: i64, now_ms: i64) -> sqlx::Res
     })
 }
 
-/// Totals per key and per model since `since_ms` (dashboard).
+/// Totals per key, per model, or overall since `since_ms` (dashboard).
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct UsageRow {
     pub label: Option<String>,
@@ -746,28 +746,71 @@ pub struct UsageRow {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub avg_latency_ms: Option<f64>,
+    pub avg_ttft_ms: Option<f64>,
+    pub prefill_tps: Option<f64>,
+    pub decode_tps: Option<f64>,
+}
+
+macro_rules! speed_cols {
+    () => {
+        "COUNT(*) AS requests,
+         COALESCE(SUM(r.status >= 400), 0) AS errors,
+         COALESCE(SUM(r.prompt_tokens), 0) AS prompt_tokens,
+         COALESCE(SUM(r.completion_tokens), 0) AS completion_tokens,
+         AVG(r.latency_ms) AS avg_latency_ms,
+         AVG(CASE WHEN r.status < 400 AND r.ttft_ms > 0 THEN r.ttft_ms END) AS avg_ttft_ms,
+         CASE WHEN SUM(CASE WHEN r.status < 400 AND r.ttft_ms > 0 AND r.prompt_tokens > 0 THEN r.ttft_ms ELSE 0 END) > 0
+              THEN SUM(CASE WHEN r.status < 400 AND r.ttft_ms > 0 AND r.prompt_tokens > 0 THEN r.prompt_tokens ELSE 0 END) * 1000.0
+                   / SUM(CASE WHEN r.status < 400 AND r.ttft_ms > 0 AND r.prompt_tokens > 0 THEN r.ttft_ms ELSE 0 END)
+              ELSE NULL END AS prefill_tps,
+         CASE WHEN SUM(CASE WHEN r.status < 400 AND r.gen_ms > 0 AND r.completion_tokens > 1 THEN r.gen_ms ELSE 0 END) > 0
+              THEN SUM(CASE WHEN r.status < 400 AND r.gen_ms > 0 AND r.completion_tokens > 1 THEN r.completion_tokens - 1 ELSE 0 END) * 1000.0
+                   / SUM(CASE WHEN r.status < 400 AND r.gen_ms > 0 AND r.completion_tokens > 1 THEN r.gen_ms ELSE 0 END)
+              ELSE NULL END AS decode_tps"
+    };
+}
+
+pub async fn usage_totals_since(pool: &SqlitePool, since_ms: i64) -> sqlx::Result<UsageRow> {
+    sqlx::query_as(concat!(
+        "SELECT NULL AS label, ",
+        speed_cols!(),
+        " FROM request_log r WHERE r.started_at > ?"
+    ))
+    .bind(since_ms)
+    .fetch_one(pool)
+    .await
 }
 
 pub async fn usage_by_key(pool: &SqlitePool, since_ms: i64) -> sqlx::Result<Vec<UsageRow>> {
-    sqlx::query_as(
-        "SELECT k.name AS label, COUNT(*) AS requests, SUM(r.status >= 400) AS errors,
-                COALESCE(SUM(r.prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(r.completion_tokens), 0) AS completion_tokens,
-                AVG(r.latency_ms) AS avg_latency_ms
-         FROM request_log r LEFT JOIN virtual_keys k ON k.id = r.key_id
-         WHERE r.started_at > ? GROUP BY r.key_id ORDER BY requests DESC",
-    )
+    sqlx::query_as(concat!(
+        "SELECT k.name AS label, ",
+        speed_cols!(),
+        " FROM request_log r LEFT JOIN virtual_keys k ON k.id = r.key_id
+         WHERE r.started_at > ? GROUP BY r.key_id ORDER BY requests DESC"
+    ))
     .bind(since_ms)
     .fetch_all(pool)
     .await
 }
 
 pub async fn usage_by_model(pool: &SqlitePool, since_ms: i64) -> sqlx::Result<Vec<UsageRow>> {
-    sqlx::query_as(
-        "SELECT r.upstream || '/' || r.model AS label, COUNT(*) AS requests, SUM(r.status >= 400) AS errors,
-                COALESCE(SUM(r.prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(r.completion_tokens), 0) AS completion_tokens,
-                AVG(r.latency_ms) AS avg_latency_ms
-         FROM request_log r WHERE r.started_at > ? GROUP BY r.upstream, r.model ORDER BY requests DESC",
-    )
+    sqlx::query_as(concat!(
+        "SELECT r.upstream || '/' || r.model AS label, ",
+        speed_cols!(),
+        " FROM request_log r WHERE r.started_at > ? GROUP BY r.upstream, r.model ORDER BY requests DESC"
+    ))
+    .bind(since_ms)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn usage_by_key_model(pool: &SqlitePool, since_ms: i64) -> sqlx::Result<Vec<UsageRow>> {
+    sqlx::query_as(concat!(
+        "SELECT COALESCE(k.name, '–') || ' · ' || r.upstream || '/' || r.model AS label, ",
+        speed_cols!(),
+        " FROM request_log r LEFT JOIN virtual_keys k ON k.id = r.key_id
+         WHERE r.started_at > ? GROUP BY r.key_id, r.upstream, r.model ORDER BY requests DESC"
+    ))
     .bind(since_ms)
     .fetch_all(pool)
     .await
