@@ -10,7 +10,8 @@
 # Example: deploy/compose/compose.yaml.
 #
 # Layers go from what changes least to what changes most: the toolchains, the dependencies (built
-# from Cargo.lock and the pnpm lock file alone), then the sources.
+# from Cargo.lock and the pnpm lock file alone), then the sources. The dist stage is what
+# scripts/build-dist.sh exports for a release, from the same layers.
 
 # The toolchains: the same text in every Kutup Home app's Dockerfile, so a build of one app
 # leaves layers the others start from.
@@ -47,6 +48,13 @@ COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN pnpm fetch --store-dir /pnpm-store
 COPY web/ ./
 RUN pnpm install --offline --frozen-lockfile --store-dir /pnpm-store && pnpm build
+
+# What a release installs (scripts/build-dist.sh exports it): the same server and web app as
+# the image.
+FROM scratch AS dist
+COPY LICENSE README.md THIRD-PARTY-LICENSES.txt config.example.toml deploy/kutup-ai-gateway.service /
+COPY --from=web /src/web/dist /web
+COPY --from=server /out/kutup-ai-gateway /
 
 FROM alpine:3 AS dirs
 RUN install -d -m 700 -o 65532 -g 65532 /out/var/lib/kutup-ai-gateway
