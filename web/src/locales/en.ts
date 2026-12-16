@@ -81,6 +81,10 @@ export const en = {
     tabKey: 'By key',
     tabModel: 'By model',
     instantYield: 'Instant release when idle',
+    awake: 'Awake',
+    sleeping: 'Sleeping',
+    sleep: 'Sleep',
+    wake: 'Wake',
     recentErrors: 'Recent errors',
     noErrors: 'No errors.',
     noTraffic: 'No requests yet.',
@@ -332,6 +336,7 @@ export const en = {
     upstream_key_invalid: 'The API key does not look valid.',
     upstream_name_taken: 'An endpoint with this name exists.',
     slot_not_idle: 'That session is running a request; its slot can only be released when idle.',
+    upstream_sleep_failed: 'Could not change the sleep state of that endpoint.',
     // not a server code: an action failed without a message of its own
     failed: 'Failed',
   },

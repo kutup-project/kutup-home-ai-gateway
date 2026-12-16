@@ -52,6 +52,10 @@ pub fn router(st: AppState) -> Router {
         .route("/chat/completions", post(proxy::chat_completions))
         .route("/completions", post(proxy::completions))
         .route("/embeddings", post(proxy::embeddings))
+        .route("/rerank", post(proxy::rerank))
+        .route("/audio/speech", post(proxy::audio_speech))
+        .route("/audio/transcriptions", post(proxy::audio_transcriptions))
+        .route("/images/generations", post(proxy::images_generations))
         .route("/messages", post(proxy::messages))
         .route("/messages/count_tokens", post(proxy::messages_count_tokens))
         .fallback(|| async {
@@ -90,6 +94,8 @@ pub fn router(st: AppState) -> Router {
         .route("/usage", get(usage))
         .route("/upstreams", get(upstreams).post(create_upstream))
         .route("/upstreams/refresh", post(refresh_upstreams))
+        .route("/upstreams/{name}/sleep", post(sleep_upstream))
+        .route("/upstreams/{name}/wake", post(wake_upstream))
         .route(
             "/upstreams/{id}",
             axum::routing::patch(update_upstream).delete(delete_upstream),
@@ -781,7 +787,14 @@ async fn dashboard(_a: AdminUser, State(st): State<AppState>) -> ApiResult<Json<
     let day = now - 86_400_000;
     let week = now - 7 * 86_400_000;
     Ok(Json(json!({
-        "slots": st.upstreams.list().iter().map(|e| e.slots.status()).collect::<Vec<_>>(),
+        "slots": st.upstreams.list().iter().map(|e| {
+            let mut s = serde_json::to_value(e.slots.status()).unwrap_or_default();
+            if let Some(obj) = s.as_object_mut() {
+                obj.insert("sleeping".into(), json!(e.sleep.is_sleeping()));
+                obj.insert("sleep_idle_secs".into(), json!(e.up.sleep_idle_secs));
+            }
+            s
+        }).collect::<Vec<_>>(),
         "totals_24h": db::usage_totals_since(&st.pool, day).await?,
         "by_key_24h": db::usage_by_key(&st.pool, day).await?,
         "by_model_24h": db::usage_by_model(&st.pool, day).await?,
@@ -870,6 +883,8 @@ async fn upstreams(_a: AdminUser, State(st): State<AppState>) -> ApiResult<Json<
                 "queue_max": u.queue_max,
                 "queue_timeout_secs": u.queue_timeout_secs,
                 "read_timeout_secs": u.read_timeout_secs,
+                "sleep_idle_secs": u.sleep_idle_secs,
+                "sleeping": e.sleep.is_sleeping(),
                 "ok": state.ok,
                 "error": state.error,
                 "checked_at": state.checked_at,
@@ -902,6 +917,8 @@ pub fn upstream_from_db(row: &db::DbUpstream, secret: &Secret) -> anyhow::Result
         queue_timeout_secs: row.queue_timeout_secs.max(0) as u64,
         read_timeout_secs: row.read_timeout_secs.max(1) as u64,
         context_lengths: Default::default(),
+        sleep_idle_secs: 0,
+        sleep_level: 1,
         id: Some(row.id),
         api_key,
     })
@@ -960,6 +977,8 @@ impl UpstreamBody {
                 .read_timeout_secs
                 .unwrap_or_else(crate::config::default_read_timeout),
             context_lengths: Default::default(),
+            sleep_idle_secs: 0,
+            sleep_level: 1,
             id,
             api_key,
         };
@@ -1078,6 +1097,42 @@ async fn delete_upstream(
     st.upstreams.remove(&row.name);
     st.catalog.write().unwrap().remove(&row.name);
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn sleep_upstream(
+    _a: AdminUser,
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let e = st.upstreams.get(&name).ok_or(ApiError::NotFound)?;
+    let changed = e
+        .sleep
+        .sleep_now(&st.http, &e.up)
+        .await
+        .map_err(|err| ApiError::unavailable("upstream_sleep_failed", err))?;
+    Ok(Json(json!({
+        "ok": true,
+        "changed": changed,
+        "sleeping": e.sleep.is_sleeping(),
+    })))
+}
+
+async fn wake_upstream(
+    _a: AdminUser,
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let e = st.upstreams.get(&name).ok_or(ApiError::NotFound)?;
+    let changed = e
+        .sleep
+        .wake_now(&st.http, &e.up)
+        .await
+        .map_err(|err| ApiError::unavailable("upstream_sleep_failed", err))?;
+    Ok(Json(json!({
+        "ok": true,
+        "changed": changed,
+        "sleeping": e.sleep.is_sleeping(),
+    })))
 }
 
 #[derive(Deserialize)]

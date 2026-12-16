@@ -195,12 +195,208 @@ pub async fn messages_count_tokens(
     proxy(st, key, headers, body, "messages/count_tokens").await
 }
 
+pub async fn rerank(
+    st: State<AppState>,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    proxy(st, key, headers, body, "rerank").await
+}
+
+pub async fn audio_speech(
+    st: State<AppState>,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    proxy(st, key, headers, body, "audio/speech").await
+}
+
+pub async fn images_generations(
+    st: State<AppState>,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    proxy(st, key, headers, body, "images/generations").await
+}
+
+/// Multipart/form-data passthrough for OpenAI `/v1/audio/transcriptions` (STT).
+pub async fn audio_transcriptions(
+    State(st): State<AppState>,
+    ApiKey(key): ApiKey,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let started = Instant::now();
+    let body = match body {
+        Ok(b) => b,
+        Err(e) => return oai_error(e.status(), "invalid_request_error", &e.body_text()),
+    };
+    let ctype = match headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        Some(v) if v.to_ascii_lowercase().starts_with("multipart/form-data") => v.to_string(),
+        _ => {
+            return oai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "expected multipart/form-data",
+            );
+        }
+    };
+    let Some((raw_model, model_span)) = extract_multipart_model(&body) else {
+        return oai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing 'model' field in multipart form",
+        );
+    };
+    let (entry_up, model) = match resolve(&st, &raw_model) {
+        Some(x) => x,
+        None => {
+            return oai_error(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                &format!(
+                    "unknown model {raw_model:?}; use \"upstream/model\" as listed by /v1/models"
+                ),
+            );
+        }
+    };
+    let upstream = entry_up.up.clone();
+    let qualified = format!("{}/{model}", upstream.name);
+    if !key.allows(&qualified) {
+        return oai_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            &format!("this key may not use {qualified}"),
+        );
+    }
+    // Rewrite only the `model` field value inside the multipart body (strip `upstream/`).
+    let mut fwd = Vec::with_capacity(body.len());
+    fwd.extend_from_slice(&body[..model_span.0]);
+    fwd.extend_from_slice(model.as_bytes());
+    fwd.extend_from_slice(&body[model_span.1..]);
+    let fwd = Bytes::from(fwd);
+
+    let session = headers
+        .get("x-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect::<String>())
+        .unwrap_or_else(|| format!("k{}-stt", key.id));
+
+    let entry = match entry_up.slots.enter(&session, Some(key.id)) {
+        Ok(e) => e,
+        Err(_) => {
+            return oai_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "the model is busy and the queue is full; try again later",
+            );
+        }
+    };
+    let queue_timeout = Duration::from_secs(upstream.queue_timeout_secs);
+    let lease = match entry {
+        Entry::Ready(l) => l,
+        Entry::Queued(ticket) => match ticket.wait(queue_timeout).await {
+            Ok(l) => l,
+            Err(_) => {
+                return oai_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "timed out waiting for a free slot",
+                );
+            }
+        },
+    };
+    let _awake = match entry_up.sleep.ensure_awake(&st.http, &upstream).await {
+        Ok(g) => g,
+        Err(e) => {
+            drop(lease);
+            return oai_error(StatusCode::BAD_GATEWAY, "upstream_error", &e);
+        }
+    };
+    let url = format!("{}/audio/transcriptions", upstream.base_url.trim_end_matches('/'));
+    let mut req = st
+        .http
+        .post(&url)
+        .timeout(Duration::from_secs(upstream.read_timeout_secs))
+        .header(header::CONTENT_TYPE, ctype)
+        .body(fwd);
+    if let Some(k) = crate::models::api_key(&upstream) {
+        req = req.bearer_auth(k);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            drop(lease);
+            return oai_error(StatusCode::BAD_GATEWAY, "upstream_error", &e.to_string());
+        }
+    };
+    let status = resp.status();
+    let resp_ct = resp.headers().get(header::CONTENT_TYPE).cloned();
+    let bytes = match read_limited(resp, st.cfg.response_max_bytes).await {
+        Ok(b) => b,
+        Err(_) => {
+            drop(lease);
+            return oai_error(StatusCode::BAD_GATEWAY, "upstream_error", "upstream response error");
+        }
+    };
+    drop(lease);
+    let log = NewLog {
+        key_id: Some(key.id),
+        upstream: upstream.name.clone(),
+        model,
+        endpoint: "audio/transcriptions".into(),
+        status: i64::from(status.as_u16()),
+        latency_ms: Some(started.elapsed().as_millis() as i64),
+        started_at: crate::now_ms(),
+        counted: status.is_success(),
+        ..Default::default()
+    };
+    let pool = st.pool.clone();
+    tokio::spawn(async move {
+        let _ = db::insert_log(&pool, &log).await;
+    });
+    let mut out = Response::builder().status(status.as_u16());
+    if let Some(ct) = resp_ct {
+        out = out.header(header::CONTENT_TYPE, ct);
+    }
+    out.body(Body::from(bytes)).unwrap_or_else(|_| {
+        oai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "response error")
+    })
+}
+
+/// Finds `name="model"` inside a raw multipart/form-data body and returns `(value, (start, end))`.
+fn extract_multipart_model(body: &[u8]) -> Option<(String, (usize, usize))> {
+    let needle = b"name=\"model\"";
+    let pos = body.windows(needle.len()).position(|w| w == needle)?;
+    let after = &body[pos + needle.len()..];
+    let sep = after.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let val_start = pos + needle.len() + sep + 4;
+    let rest = &body[val_start..];
+    let val_end_rel = rest.windows(2).position(|w| w == b"\r\n")?;
+    let val_end = val_start + val_end_rel;
+    let s = std::str::from_utf8(&body[val_start..val_end]).ok()?.trim().to_string();
+    if s.is_empty() { None } else { Some((s, (val_start, val_end))) }
+}
+
 fn is_anthropic(endpoint: &str) -> bool {
     endpoint == "messages" || endpoint == "messages/count_tokens"
 }
 
 fn no_completion(endpoint: &str) -> bool {
-    endpoint == "embeddings" || endpoint == "messages/count_tokens"
+    matches!(
+        endpoint,
+        "embeddings"
+            | "messages/count_tokens"
+            | "rerank"
+            | "audio/speech"
+            | "audio/transcriptions"
+            | "images/generations"
+    )
 }
 
 /// How a request ended.
@@ -575,6 +771,15 @@ async fn proxy(
                     }
                 }
             };
+            let _awake = match entry_up.sleep.ensure_awake(&ctx.st.http, &upstream).await {
+                Ok(g) => g,
+                Err(e) => {
+                    drop(lease);
+                    let _ = send_client(&tx, sse_error(endpoint, &e), send_timeout).await;
+                    ctx.finish(Outcome::failed(502, e));
+                    return;
+                }
+            };
             stream_upstream(upstream, endpoint, extra_headers, body, lease, ctx, tx, send_timeout).await;
         });
         return Response::builder()
@@ -612,6 +817,14 @@ async fn proxy(
                     );
                 }
             }
+        }
+    };
+    let _awake = match entry_up.sleep.ensure_awake(&st.http, &upstream).await {
+        Ok(g) => g,
+        Err(e) => {
+            drop(lease);
+            ctx.finish(Outcome::failed(502, e.clone()));
+            return oai_error(StatusCode::BAD_GATEWAY, "upstream_error", &e);
         }
     };
     ctx.forwarded = true;

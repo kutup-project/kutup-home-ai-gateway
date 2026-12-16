@@ -93,6 +93,10 @@ export const api = {
 
   upstreams: () => request<UpstreamInfo[]>('GET', '/upstreams'),
   refreshUpstreams: () => request<UpstreamInfo[]>('POST', '/upstreams/refresh'),
+  sleepUpstream: (name: string) =>
+    request<{ ok: boolean; changed: boolean; sleeping: boolean }>('POST', `/upstreams/${encodeURIComponent(name)}/sleep`),
+  wakeUpstream: (name: string) =>
+    request<{ ok: boolean; changed: boolean; sleeping: boolean }>('POST', `/upstreams/${encodeURIComponent(name)}/wake`),
   createUpstream: (u: UpstreamInput) => request<UpstreamInfo[]>('POST', '/upstreams', u),
   updateUpstream: (id: number, u: UpstreamInput) => request<UpstreamInfo[]>('PATCH', `/upstreams/${id}`, u),
   deleteUpstream: (id: number) => request<void>('DELETE', `/upstreams/${id}`),

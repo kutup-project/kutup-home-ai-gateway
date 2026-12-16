@@ -81,6 +81,10 @@ export const tr: Messages = {
     tabKey: 'Anahtara göre',
     tabModel: 'Modele göre',
     instantYield: 'Boşta anında serbest kalır',
+    awake: 'Uyanık',
+    sleeping: 'Uyuyor',
+    sleep: 'Uyut',
+    wake: 'Uyandır',
     recentErrors: 'Son hatalar',
     noErrors: 'Hata yok.',
     noTraffic: 'Henüz istek yok.',
@@ -330,6 +334,7 @@ export const tr: Messages = {
     upstream_key_invalid: 'API anahtarı geçerli görünmüyor.',
     upstream_name_taken: 'Bu adda bir uç nokta var.',
     slot_not_idle: 'Bu oturum bir istek çalıştırıyor; yuvası yalnızca boştayken boşaltılabilir.',
+    upstream_sleep_failed: 'Bu uç noktanın uyku durumu değiştirilemedi.',
     failed: 'Başarısız',
   },
 }

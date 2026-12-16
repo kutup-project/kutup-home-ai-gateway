@@ -5,11 +5,13 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::config::Upstream;
+use crate::sleep::SleepState;
 use crate::slots::Slots;
 
 pub struct Entry {
     pub up: Upstream,
     pub slots: Arc<Slots>,
+    pub sleep: Arc<SleepState>,
 }
 
 #[derive(Clone, Default)]
@@ -39,12 +41,14 @@ impl Registry {
         {
             Some(i) => {
                 let slots = list[i].slots.clone();
+                let sleep = list[i].sleep.clone();
                 slots.reconfigure(up.max_sessions, idle, up.queue_max);
-                list[i] = Arc::new(Entry { up, slots });
+                list[i] = Arc::new(Entry { up, slots, sleep });
             }
             None => {
                 let slots = Slots::new(&up.name, up.max_sessions, idle, up.queue_max);
-                list.push(Arc::new(Entry { up, slots }));
+                let sleep = SleepState::new();
+                list.push(Arc::new(Entry { up, slots, sleep }));
             }
         }
     }

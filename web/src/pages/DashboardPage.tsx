@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Activity, Clock, Gauge, Hourglass, Unlock, Zap } from 'lucide-react'
+import { Activity, Clock, Gauge, Hourglass, Moon, Sun, Unlock, Zap } from 'lucide-react'
 import { toast } from 'sonner'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api'
@@ -47,6 +47,19 @@ export function DashboardPage() {
     }
   }
 
+  const toggleSleep = async (upstream: string, sleeping: boolean) => {
+    try {
+      if (sleeping) {
+        await api.wakeUpstream(upstream)
+      } else {
+        await api.sleepUpstream(upstream)
+      }
+      load()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t('errors.failed'))
+    }
+  }
+
   const rows =
     !data
       ? []
@@ -65,7 +78,7 @@ export function DashboardPage() {
         <>
           <div className="space-y-2.5">
             {data.slots.map((s) => (
-              <CompactSlotsBar key={s.upstream} status={s} onRelease={release} />
+              <CompactSlotsBar key={s.upstream} status={s} onRelease={release} onToggleSleep={toggleSleep} />
             ))}
           </div>
 
@@ -122,9 +135,11 @@ export function DashboardPage() {
 function CompactSlotsBar({
   status: s,
   onRelease,
+  onToggleSleep,
 }: {
   status: SlotStatus
   onRelease: (upstream: string, session: string) => void
+  onToggleSleep: (upstream: string, sleeping: boolean) => void
 }) {
   const { t } = useTranslation()
   const runningCount = s.held.filter((h) => h.in_flight > 0).length
@@ -139,6 +154,22 @@ function CompactSlotsBar({
           <span className="font-mono text-xs text-muted-foreground">
             {s.held.length}/{s.max_sessions}
           </span>
+          {(s.sleep_idle_secs ?? 0) > 0 || s.sleeping ? (
+            <button
+              type="button"
+              onClick={() => onToggleSleep(s.upstream, Boolean(s.sleeping))}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                s.sleeping
+                  ? 'border-border bg-muted/60 text-muted-foreground hover:bg-muted'
+                  : 'border-status-ok/30 bg-status-ok/10 text-status-ok hover:bg-status-ok/20',
+              )}
+              title={s.sleeping ? t('dash.wake') : t('dash.sleep')}
+            >
+              {s.sleeping ? <Moon className="size-3" aria-hidden /> : <Sun className="size-3" aria-hidden />}
+              {s.sleeping ? t('dash.sleeping') : t('dash.awake')}
+            </button>
+          ) : null}
         </div>
 
         {/* Compact segmented slot indicator */}

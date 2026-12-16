@@ -88,6 +88,12 @@ pub struct Upstream {
     /// Context length per model when the server does not report it ({ "model-a" = 262144 }).
     #[serde(default)]
     pub context_lengths: std::collections::HashMap<String, i64>,
+    /// Auto-sleep after this many idle seconds via POST /sleep (0 = disabled).
+    #[serde(default)]
+    pub sleep_idle_secs: u64,
+    /// vLLM sleep level (1 = offload to host RAM, 2 = discard weights).
+    #[serde(default = "default_sleep_level")]
+    pub sleep_level: u8,
     /// Database id for upstreams added in the admin UI (None = from the config file).
     #[serde(skip)]
     pub id: Option<i64>,
@@ -252,6 +258,9 @@ fn default_body_retention() -> u32 {
 }
 fn default_body_max() -> usize {
     1_000_000
+}
+fn default_sleep_level() -> u8 {
+    1
 }
 pub fn default_sessions() -> usize {
     3

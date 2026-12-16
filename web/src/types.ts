@@ -157,6 +157,8 @@ export interface SlotStatus {
   upstream: string
   max_sessions: number
   idle_secs: number
+  sleeping?: boolean
+  sleep_idle_secs?: number
   held: HeldSlot[]
   queue: QueuedRequest[]
 }
@@ -195,6 +197,8 @@ export interface UpstreamInfo {
   queue_max: number
   queue_timeout_secs: number
   read_timeout_secs: number
+  sleeping?: boolean
+  sleep_idle_secs?: number
   ok: boolean
   error: string | null
   checked_at: number | null

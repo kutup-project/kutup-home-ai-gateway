@@ -29,6 +29,7 @@ mod proxy;
 #[cfg(test)]
 mod proxy_tests;
 mod server;
+mod sleep;
 mod slots;
 mod upstreams;
 
@@ -231,6 +232,7 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     models::refresh(&registry, &http, &catalog).await;
     models::spawn_refresher(registry.clone(), http.clone(), catalog.clone());
     slots::spawn_ticker(registry.clone());
+    sleep::spawn_ticker(registry.clone(), http.clone());
 
     // hourly housekeeping: expired admin sessions, old request log rows
     let (prune_pool, retention, body_retention) = (
