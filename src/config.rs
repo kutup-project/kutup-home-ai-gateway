@@ -94,6 +94,10 @@ pub struct Upstream {
     /// vLLM sleep level (1 = offload to host RAM, 2 = discard weights).
     #[serde(default = "default_sleep_level")]
     pub sleep_level: u8,
+    /// Optional mutual-exclusion group (e.g. "gpu0"): waking this upstream first puts awake
+    /// siblings in the same group to sleep so they can safely share limited VRAM.
+    #[serde(default)]
+    pub sleep_group: Option<String>,
     /// Database id for upstreams added in the admin UI (None = from the config file).
     #[serde(skip)]
     pub id: Option<i64>,

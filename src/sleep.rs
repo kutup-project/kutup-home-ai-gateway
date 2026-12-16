@@ -64,9 +64,11 @@ impl SleepState {
     }
 
     /// Ensures the upstream is awake and returns an [`InflightGuard`] that prevents
-    /// auto-sleep until the request finishes.
+    /// auto-sleep until the request finishes. If `up.sleep_group` is set, any awake
+    /// sibling in the same group is put to sleep before waking `up`.
     pub async fn ensure_awake(
         self: &Arc<Self>,
+        registry: &Registry,
         http: &reqwest::Client,
         up: &Upstream,
     ) -> Result<InflightGuard, String> {
@@ -85,6 +87,7 @@ impl SleepState {
 
         let _lock = self.op.lock().await;
         if self.is_sleeping() {
+            sleep_siblings(registry, http, up).await;
             let url = format!("{}/wake_up", root_url(&up.base_url));
             let started = Instant::now();
             let mut req = http.post(&url).timeout(SLEEP_OP_TIMEOUT);
@@ -198,9 +201,54 @@ pub fn root_url(base_url: &str) -> String {
         .to_string()
 }
 
+/// Puts awake siblings in the same `sleep_group` to sleep before waking `up`.
+async fn sleep_siblings(registry: &Registry, http: &reqwest::Client, up: &Upstream) {
+    let Some(group) = up.sleep_group.as_deref().filter(|g| !g.is_empty()) else {
+        return;
+    };
+    for other in registry.list() {
+        if other.up.name == up.name {
+            continue;
+        }
+        if other.up.sleep_group.as_deref() == Some(group) && !other.sleep.is_sleeping() {
+            if let Err(err) = other.sleep.sleep_now(http, &other.up).await {
+                warn!(
+                    upstream = %other.up.name,
+                    group,
+                    error = %err,
+                    "failed to sleep sibling before wake"
+                );
+            }
+        }
+    }
+}
+
+/// Queries `GET /is_sleeping` once so the gateway knows if an upstream was already asleep on start.
+async fn sync_initial_state(registry: &Registry, http: &reqwest::Client) {
+    for e in registry.list() {
+        if e.up.sleep_idle_secs == 0 && e.up.sleep_group.is_none() {
+            continue;
+        }
+        let url = format!("{}/is_sleeping", root_url(&e.up.base_url));
+        let mut req = http.get(&url).timeout(Duration::from_secs(5));
+        if let Some(key) = api_key(&e.up) {
+            req = req.bearer_auth(key);
+        }
+        if let Ok(resp) = req.send().await
+            && resp.status().is_success()
+            && let Ok(v) = resp.json::<serde_json::Value>().await
+            && v["is_sleeping"].as_bool() == Some(true)
+        {
+            e.sleep.sleeping.store(true, Ordering::SeqCst);
+            info!(upstream = %e.up.name, "upstream is already sleeping");
+        }
+    }
+}
+
 /// Periodically checks upstreams with `sleep_idle_secs > 0` and puts idle ones to sleep.
 pub fn spawn_ticker(registry: Registry, http: reqwest::Client) {
     tokio::spawn(async move {
+        sync_initial_state(&registry, &http).await;
         let mut tick = tokio::time::interval(Duration::from_secs(10));
         loop {
             tick.tick().await;
@@ -239,6 +287,7 @@ mod tests {
             context_lengths: Default::default(),
             sleep_idle_secs: 60,
             sleep_level: 1,
+            sleep_group: None,
             id: None,
             api_key: None,
         }
@@ -296,8 +345,9 @@ mod tests {
         assert!(!state.sleep_now(&http, &up).await.unwrap());
         assert_eq!(sleeps.load(Ordering::SeqCst), 1);
 
+        let registry = Registry::default();
         // ensure_awake transparently wakes and holds an inflight guard.
-        let guard = state.ensure_awake(&http, &up).await.unwrap();
+        let guard = state.ensure_awake(&registry, &http, &up).await.unwrap();
         assert!(!state.is_sleeping());
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         assert_eq!(state.inflight(), 1);

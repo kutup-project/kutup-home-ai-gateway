@@ -919,6 +919,7 @@ pub fn upstream_from_db(row: &db::DbUpstream, secret: &Secret) -> anyhow::Result
         context_lengths: Default::default(),
         sleep_idle_secs: 0,
         sleep_level: 1,
+        sleep_group: None,
         id: Some(row.id),
         api_key,
     })
@@ -979,6 +980,7 @@ impl UpstreamBody {
             context_lengths: Default::default(),
             sleep_idle_secs: 0,
             sleep_level: 1,
+            sleep_group: None,
             id,
             api_key,
         };

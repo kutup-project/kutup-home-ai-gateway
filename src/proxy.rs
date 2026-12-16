@@ -311,7 +311,7 @@ pub async fn audio_transcriptions(
             }
         },
     };
-    let _awake = match entry_up.sleep.ensure_awake(&st.http, &upstream).await {
+    let _awake = match entry_up.sleep.ensure_awake(&st.upstreams, &st.http, &upstream).await {
         Ok(g) => g,
         Err(e) => {
             drop(lease);
@@ -771,7 +771,7 @@ async fn proxy(
                     }
                 }
             };
-            let _awake = match entry_up.sleep.ensure_awake(&ctx.st.http, &upstream).await {
+            let _awake = match entry_up.sleep.ensure_awake(&ctx.st.upstreams, &ctx.st.http, &upstream).await {
                 Ok(g) => g,
                 Err(e) => {
                     drop(lease);
@@ -819,7 +819,7 @@ async fn proxy(
             }
         }
     };
-    let _awake = match entry_up.sleep.ensure_awake(&st.http, &upstream).await {
+    let _awake = match entry_up.sleep.ensure_awake(&st.upstreams, &st.http, &upstream).await {
         Ok(g) => g,
         Err(e) => {
             drop(lease);
