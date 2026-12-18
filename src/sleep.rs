@@ -72,22 +72,22 @@ impl SleepState {
         http: &reqwest::Client,
         up: &Upstream,
     ) -> Result<InflightGuard, String> {
-        // Fast path: already awake (zero lock contention).
-        if !self.is_sleeping() {
+        // Fast path: already awake and no awake sibling in the same sleep_group (zero lock contention).
+        if !self.is_sleeping() && !has_awake_sibling(registry, up) {
             self.inflight.fetch_add(1, Ordering::SeqCst);
-            if !self.is_sleeping() {
+            if !self.is_sleeping() && !has_awake_sibling(registry, up) {
                 self.touch();
                 return Ok(InflightGuard {
                     state: Arc::clone(self),
                 });
             }
-            // Raced with sleep_now: undo and take the serialized wake path.
+            // Raced with sleep_now or a sibling woke up: undo and take the serialized path.
             self.inflight.fetch_sub(1, Ordering::SeqCst);
         }
 
         let _lock = self.op.lock().await;
+        sleep_siblings(registry, http, up).await;
         if self.is_sleeping() {
-            sleep_siblings(registry, http, up).await;
             let url = format!("{}/wake_up", root_url(&up.base_url));
             let started = Instant::now();
             let mut req = http.post(&url).timeout(SLEEP_OP_TIMEOUT);
@@ -199,6 +199,18 @@ pub fn root_url(base_url: &str) -> String {
         .unwrap_or(trimmed)
         .trim_end_matches('/')
         .to_string()
+}
+
+/// Returns true if any other upstream in the same `sleep_group` is currently awake.
+fn has_awake_sibling(registry: &Registry, up: &Upstream) -> bool {
+    let Some(group) = up.sleep_group.as_deref().filter(|g| !g.is_empty()) else {
+        return false;
+    };
+    registry.list().iter().any(|other| {
+        other.up.name != up.name
+            && other.up.sleep_group.as_deref() == Some(group)
+            && !other.sleep.is_sleeping()
+    })
 }
 
 /// Puts awake siblings in the same `sleep_group` to sleep before waking `up`.
