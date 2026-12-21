@@ -300,6 +300,8 @@ mod tests {
             sleep_idle_secs: 60,
             sleep_level: 1,
             sleep_group: None,
+            default_alias: false,
+            default_reasoning_effort: None,
             id: None,
             api_key: None,
         }

@@ -98,6 +98,14 @@ pub struct Upstream {
     /// siblings in the same group to sleep so they can safely share limited VRAM.
     #[serde(default)]
     pub sleep_group: Option<String>,
+    /// Advertise `<name>/default` in `/v1/models` and route it to whichever model this
+    /// upstream currently serves.
+    #[serde(default)]
+    pub default_alias: bool,
+    /// Default reasoning effort (e.g. "low", "medium", "high", "xhigh") injected on
+    /// chat/completions for models whose template supports it when the client omits one.
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
     /// Database id for upstreams added in the admin UI (None = from the config file).
     #[serde(skip)]
     pub id: Option<i64>,

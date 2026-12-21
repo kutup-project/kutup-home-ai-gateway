@@ -151,12 +151,21 @@ pub async fn refresh(registry: &Registry, client: &reqwest::Client, catalog: &Ca
 
 pub fn spawn_refresher(registry: Registry, client: reqwest::Client, catalog: Catalog) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
             tick.tick().await;
             refresh(&registry, &client, &catalog).await;
         }
     });
+}
+
+/// First discovered model currently served by `upstream`, if any.
+pub fn primary_model(catalog: &Catalog, upstream: &str) -> Option<ModelInfo> {
+    catalog
+        .read()
+        .unwrap()
+        .get(upstream)
+        .and_then(|s| s.models.first().cloned())
 }
 
 /// All known models, in upstream order.

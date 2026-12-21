@@ -132,19 +132,40 @@ impl FromRequestParts<AppState> for ApiKey {
 
 /// GET /v1/models: the models this key may use, with context lengths.
 pub async fn list_models(State(st): State<AppState>, ApiKey(key): ApiKey) -> Response {
-    let data: Vec<Value> = crate::models::all(&st.upstreams, &st.catalog)
-        .into_iter()
-        .filter(|m| key.allows(&m.id))
-        .map(|m| {
-            json!({
-                "id": m.id,
-                "object": "model",
-                "owned_by": m.upstream,
-                "context_length": m.context_length,
-                "max_model_len": m.context_length,
-            })
-        })
-        .collect();
+    let mut data: Vec<Value> = Vec::new();
+    let upstreams = st.upstreams.list();
+    let cat = st.catalog.read().unwrap().clone();
+    for e in &upstreams {
+        let Some(state) = cat.get(&e.up.name) else {
+            continue;
+        };
+        if e.up.default_alias
+            && let Some(primary) = state.models.first()
+        {
+            let alias_id = format!("{}/default", e.up.name);
+            if key.allows(&alias_id) || key.allows(&primary.id) {
+                data.push(json!({
+                    "id": alias_id,
+                    "object": "model",
+                    "owned_by": e.up.name,
+                    "context_length": primary.context_length,
+                    "max_model_len": primary.context_length,
+                    "target": primary.id,
+                }));
+            }
+        }
+        for m in &state.models {
+            if key.allows(&m.id) {
+                data.push(json!({
+                    "id": m.id,
+                    "object": "model",
+                    "owned_by": m.upstream,
+                    "context_length": m.context_length,
+                    "max_model_len": m.context_length,
+                }));
+            }
+        }
+    }
     Json(json!({ "object": "list", "data": data })).into_response()
 }
 
@@ -251,7 +272,7 @@ pub async fn audio_transcriptions(
             "missing 'model' field in multipart form",
         );
     };
-    let (entry_up, model) = match resolve(&st, &raw_model) {
+    let (entry_up, model, is_alias) = match resolve_async(&st, &raw_model).await {
         Some(x) => x,
         None => {
             return oai_error(
@@ -265,7 +286,7 @@ pub async fn audio_transcriptions(
     };
     let upstream = entry_up.up.clone();
     let qualified = format!("{}/{model}", upstream.name);
-    if !key.allows(&qualified) {
+    if !key.allows(&qualified) && !(is_alias && key.allows(&raw_model)) {
         return oai_error(
             StatusCode::FORBIDDEN,
             "permission_error",
@@ -609,7 +630,7 @@ async fn proxy(
     };
     drop(body);
     let full = req["model"].as_str().unwrap_or("").to_string();
-    let (entry_up, model) = match resolve(&st, &full) {
+    let (entry_up, model, is_alias) = match resolve_async(&st, &full).await {
         Some(x) => x,
         None => {
             return oai_error(
@@ -621,7 +642,7 @@ async fn proxy(
     };
     let upstream = entry_up.up.clone();
     let qualified = format!("{}/{model}", upstream.name);
-    if !key.allows(&qualified) {
+    if !key.allows(&qualified) && !(is_alias && key.allows(&full)) {
         return oai_error(
             StatusCode::FORBIDDEN,
             "permission_error",
@@ -629,6 +650,9 @@ async fn proxy(
         );
     }
     req["model"] = Value::String(model.clone());
+    if endpoint == "chat/completions" {
+        normalize_reasoning(&mut req, &upstream, &model);
+    }
     let stream = req["stream"].as_bool().unwrap_or(false) && !no_completion(endpoint);
     if stream && !is_anthropic(endpoint)
         && let Err(e) = include_usage(&mut req)
@@ -909,19 +933,123 @@ async fn read_limited(resp: reqwest::Response, max: usize) -> Result<Bytes, Body
     Ok(buf.into())
 }
 
-/// "local/model-a" -> (upstream, "model-a"); a bare name works when one upstream serves it.
-fn resolve(st: &AppState, full: &str) -> Option<(Arc<crate::upstreams::Entry>, String)> {
+/// "local/model-a" -> (upstream, "model-a", is_alias); "<upstream>/default" resolves to the
+/// upstream's currently discovered primary model; a bare name works when one upstream serves it.
+fn resolve(st: &AppState, full: &str) -> Option<(Arc<crate::upstreams::Entry>, String, bool)> {
     if let Some((up, model)) = full.split_once('/')
         && let Some(u) = st.upstreams.get(up)
         && !model.is_empty()
     {
-        return Some((u, model.to_string()));
+        if model == "default" {
+            let primary = crate::models::primary_model(&st.catalog, up)?;
+            return Some((u, primary.model, true));
+        }
+        return Some((u, model.to_string(), false));
     }
     // a bare model name: the upstream that lists it
     let all = crate::models::all(&st.upstreams, &st.catalog);
     let mut hits = all.iter().filter(|m| m.model == full);
     match (hits.next(), hits.next()) {
-        (Some(m), None) => st.upstreams.get(&m.upstream).map(|u| (u, full.to_string())),
+        (Some(m), None) => st
+            .upstreams
+            .get(&m.upstream)
+            .map(|u| (u, full.to_string(), false)),
+        _ => None,
+    }
+}
+
+/// Like [`resolve`], but triggers an immediate upstream model refresh if `<upstream>/default`
+/// has not been discovered yet.
+async fn resolve_async(
+    st: &AppState,
+    full: &str,
+) -> Option<(Arc<crate::upstreams::Entry>, String, bool)> {
+    if let Some(hit) = resolve(st, full) {
+        return Some(hit);
+    }
+    if let Some((up, "default")) = full.split_once('/')
+        && let Some(u) = st.upstreams.get(up)
+    {
+        crate::models::refresh_upstream(&st.http, &st.catalog, &u.up).await;
+        return resolve(st, full);
+    }
+    None
+}
+
+/// Translates OpenAI-style `reasoning_effort` and `chat_template_kwargs` into each model
+/// family's native template arguments, and applies `upstream.default_reasoning_effort` when
+/// omitted so models like Muse-Glimmer don't fall back to `xhigh` on every short chat.
+fn normalize_reasoning(req: &mut Value, upstream: &crate::config::Upstream, model: &str) {
+    let Some(obj) = req.as_object_mut() else {
+        return;
+    };
+    let lower = model.to_ascii_lowercase();
+    let is_muse = lower.contains("muse-glimmer") || lower.contains("muse_glimmer");
+    let is_qwen = lower.contains("qwen") || lower.contains("daisyrose");
+
+    if is_muse {
+        let top_effort = obj
+            .remove("reasoning_effort")
+            .and_then(|v| v.as_str().map(str::to_ascii_lowercase));
+        let existing_effort = obj
+            .get("chat_template_kwargs")
+            .and_then(|v| v.get("reasoning_effort"))
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
+        let enable_thinking_false = obj
+            .get("chat_template_kwargs")
+            .and_then(|v| v.get("enable_thinking"))
+            .and_then(Value::as_bool)
+            == Some(false);
+
+        let chosen = existing_effort
+            .as_deref()
+            .and_then(map_muse_effort)
+            .or_else(|| top_effort.as_deref().and_then(map_muse_effort))
+            .or_else(|| if enable_thinking_false { Some("low") } else { None })
+            .or_else(|| {
+                upstream
+                    .default_reasoning_effort
+                    .as_deref()
+                    .and_then(map_muse_effort)
+            });
+
+        if let Some(effort) = chosen {
+            let kwargs = obj
+                .entry("chat_template_kwargs")
+                .or_insert_with(|| json!({}));
+            if let Some(kobj) = kwargs.as_object_mut() {
+                kobj.insert("reasoning_effort".into(), json!(effort));
+            }
+        }
+    } else if is_qwen {
+        if let Some(top_effort) = obj
+            .remove("reasoning_effort")
+            .and_then(|v| v.as_str().map(str::to_ascii_lowercase))
+        {
+            let has_explicit = obj
+                .get("chat_template_kwargs")
+                .and_then(|v| v.get("enable_thinking"))
+                .is_some();
+            if !has_explicit {
+                let enable = !matches!(top_effort.as_str(), "none" | "off" | "disabled");
+                let kwargs = obj
+                    .entry("chat_template_kwargs")
+                    .or_insert_with(|| json!({}));
+                if let Some(kobj) = kwargs.as_object_mut() {
+                    kobj.insert("enable_thinking".into(), json!(enable));
+                }
+            }
+        }
+    }
+}
+
+fn map_muse_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "minimal" | "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
         _ => None,
     }
 }
@@ -1536,5 +1664,40 @@ mod tests {
     fn key_hash_is_stable() {
         assert_eq!(hash_key("abc").len(), 64);
         assert_eq!(hash_key("abc"), hash_key("abc"));
+    }
+
+    #[test]
+    fn normalizes_reasoning_for_muse_and_qwen() {
+        let cfg = crate::config::parse(
+            "allowed_origins=['https://x.example']\n[[upstream]]\nname='radiance'\nbase_url='http://h/v1'\ndefault_alias=true\ndefault_reasoning_effort='medium'\n",
+        )
+        .unwrap();
+        let up = &cfg.upstreams[0];
+
+        // Muse-Glimmer: omitted effort gets upstream default ("medium")
+        let mut r = json!({"model": "Muse-Glimmer-1.5-30B", "messages": []});
+        normalize_reasoning(&mut r, up, "Muse-Glimmer-1.5-30B");
+        assert_eq!(r["chat_template_kwargs"]["reasoning_effort"], "medium");
+
+        // Muse-Glimmer: top-level reasoning_effort mapped & stripped
+        let mut r = json!({"model": "Muse-Glimmer-1.5-30B", "reasoning_effort": "high", "messages": []});
+        normalize_reasoning(&mut r, up, "Muse-Glimmer-1.5-30B");
+        assert!(r.get("reasoning_effort").is_none());
+        assert_eq!(r["chat_template_kwargs"]["reasoning_effort"], "high");
+
+        // Muse-Glimmer: compaction's enable_thinking=false maps to low
+        let mut r = json!({"model": "Muse-Glimmer-1.5-30B", "chat_template_kwargs": {"enable_thinking": false}});
+        normalize_reasoning(&mut r, up, "Muse-Glimmer-1.5-30B");
+        assert_eq!(r["chat_template_kwargs"]["reasoning_effort"], "low");
+
+        // Qwen4: top-level reasoning_effort maps to enable_thinking
+        let mut r = json!({"model": "Qwen4-35B-A3B", "reasoning_effort": "off"});
+        normalize_reasoning(&mut r, up, "Qwen4-35B-A3B");
+        assert!(r.get("reasoning_effort").is_none());
+        assert_eq!(r["chat_template_kwargs"]["enable_thinking"], false);
+
+        let mut r = json!({"model": "Qwen4-35B-A3B", "reasoning_effort": "high"});
+        normalize_reasoning(&mut r, up, "Qwen4-35B-A3B");
+        assert_eq!(r["chat_template_kwargs"]["enable_thinking"], true);
     }
 }
