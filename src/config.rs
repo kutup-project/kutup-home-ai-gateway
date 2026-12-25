@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,13 +60,32 @@ pub struct Config {
     pub oidc: Option<kutup_home_oidc_client::OidcConfig>,
 }
 
-/// One inference server (vLLM, llama.cpp, another OpenAI-compatible API).
+/// Kind of upstream server: OpenAI-compatible inference server (default) or a tool service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamKind {
+    #[default]
+    Openai,
+    Crawl,
+    Sandbox,
+}
+
+impl UpstreamKind {
+    pub fn is_tool(self) -> bool {
+        !matches!(self, Self::Openai)
+    }
+}
+
+/// One inference server (vLLM, llama.cpp, another OpenAI-compatible API) or tool service.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
     /// Prefix in model names: "local" -> "local/model-a".
     pub name: String,
-    /// OpenAI-compatible base URL ending in /v1.
+    /// Upstream kind: "openai" (default), "crawl", or "sandbox".
+    #[serde(default)]
+    pub kind: UpstreamKind,
+    /// Base URL (ending in /v1 for OpenAI-compatible upstreams, or root URL for tools).
     pub base_url: String,
     /// Environment variable holding the upstream's API key (optional).
     pub api_key_env: Option<String>,

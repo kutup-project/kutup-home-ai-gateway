@@ -14,14 +14,15 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Path as AxumPath, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt as _;
 use serde_json::{Value, json};
@@ -136,6 +137,9 @@ pub async fn list_models(State(st): State<AppState>, ApiKey(key): ApiKey) -> Res
     let upstreams = st.upstreams.list();
     let cat = st.catalog.read().unwrap().clone();
     for e in &upstreams {
+        if e.up.kind.is_tool() {
+            continue;
+        }
         let Some(state) = cat.get(&e.up.name) else {
             continue;
         };
@@ -938,6 +942,7 @@ async fn read_limited(resp: reqwest::Response, max: usize) -> Result<Bytes, Body
 fn resolve(st: &AppState, full: &str) -> Option<(Arc<crate::upstreams::Entry>, String, bool)> {
     if let Some((up, model)) = full.split_once('/')
         && let Some(u) = st.upstreams.get(up)
+        && !u.up.kind.is_tool()
         && !model.is_empty()
     {
         if model == "default" {
@@ -946,9 +951,15 @@ fn resolve(st: &AppState, full: &str) -> Option<(Arc<crate::upstreams::Entry>, S
         }
         return Some((u, model.to_string(), false));
     }
-    // a bare model name: the upstream that lists it
+    // a bare model name: the upstream that lists it (OpenAI upstreams only)
     let all = crate::models::all(&st.upstreams, &st.catalog);
-    let mut hits = all.iter().filter(|m| m.model == full);
+    let mut hits = all.iter().filter(|m| {
+        m.model == full
+            && st
+                .upstreams
+                .get(&m.upstream)
+                .is_some_and(|u| !u.up.kind.is_tool())
+    });
     match (hits.next(), hits.next()) {
         (Some(m), None) => st
             .upstreams
@@ -1553,6 +1564,332 @@ fn cap(text: &str, max: usize) -> (String, bool) {
     (text[..end].to_string(), true)
 }
 
+// --- tool upstreams: /crawl/* (kutup-home-crawl) and /sandbox/* (kutup-sandbox) ---
+
+static TOOL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn crawl_capability(method: &Method, path: &str) -> Option<(&'static str, bool)> {
+    let p = path.trim_start_matches('/');
+    match (method, p) {
+        (&Method::GET, "health" | "v0/health/readiness") => Some(("health", true)),
+        (&Method::POST, "v2/scrape") => Some(("scrape", false)),
+        (&Method::POST, "v2/search") => Some(("search", false)),
+        (&Method::POST, "v2/map") => Some(("map", false)),
+        (&Method::POST, "v2/crawl") => Some(("crawl", false)),
+        (&Method::GET | &Method::DELETE, rest) if rest.starts_with("v2/crawl/") => {
+            Some(("crawl", false))
+        }
+        (&Method::POST, "v2/pdf/pages") => Some(("pdf", false)),
+        _ => None,
+    }
+}
+
+fn sandbox_capability(method: &Method, path: &str) -> Option<(&'static str, bool)> {
+    let p = path.trim_start_matches('/');
+    match (method, p) {
+        (&Method::GET, "healthz") => Some(("health", true)),
+        (&Method::POST, "run") => Some(("run", false)),
+        (&Method::POST, "convert") => Some(("convert", false)),
+        _ => None,
+    }
+}
+
+pub async fn crawl_proxy(
+    State(st): State<AppState>,
+    ApiKey(key): ApiKey,
+    method: Method,
+    AxumPath(path): AxumPath<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some((cap, is_health)) = crawl_capability(&method, &path) else {
+        return oai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "unknown crawl endpoint",
+        );
+    };
+    proxy_tool(
+        st,
+        key,
+        crate::config::UpstreamKind::Crawl,
+        cap,
+        is_health,
+        method,
+        path,
+        uri.query().map(str::to_string),
+        headers,
+        body,
+    )
+    .await
+}
+
+pub async fn sandbox_proxy(
+    State(st): State<AppState>,
+    ApiKey(key): ApiKey,
+    method: Method,
+    AxumPath(path): AxumPath<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some((cap, is_health)) = sandbox_capability(&method, &path) else {
+        return oai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "unknown sandbox endpoint",
+        );
+    };
+    proxy_tool(
+        st,
+        key,
+        crate::config::UpstreamKind::Sandbox,
+        cap,
+        is_health,
+        method,
+        path,
+        uri.query().map(str::to_string),
+        headers,
+        body,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_tool(
+    st: AppState,
+    key: VirtualKey,
+    kind: crate::config::UpstreamKind,
+    cap: &'static str,
+    is_health: bool,
+    method: Method,
+    path: String,
+    query: Option<String>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let started = Instant::now();
+    let Some(entry_up) = st.upstreams.list().into_iter().find(|e| e.up.kind == kind) else {
+        return oai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream_error",
+            "tool upstream is not configured",
+        );
+    };
+    let upstream = entry_up.up.clone();
+    let qualified = format!("{}/{cap}", upstream.name);
+
+    let allowed = if is_health {
+        key.allows_any_tool(&upstream.name)
+    } else {
+        key.allows_tool(&qualified)
+    };
+    if !allowed {
+        return oai_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            &format!("this key may not use {qualified}"),
+        );
+    }
+
+    let body = match body {
+        Ok(b) => b,
+        Err(e) => return oai_error(e.status(), "invalid_request_error", &e.body_text()),
+    };
+
+    let clean_path = path.trim_start_matches('/');
+    let mut url = format!("{}/{}", upstream.base_url.trim_end_matches('/'), clean_path);
+    if let Some(q) = query.as_deref().filter(|s| !s.is_empty()) {
+        url.push('?');
+        url.push_str(q);
+    }
+
+    // Health checks pass straight through without consuming a slot or quota.
+    if is_health {
+        let mut req = st
+            .http
+            .request(method, &url)
+            .timeout(Duration::from_secs(10));
+        if let Some(k) = crate::models::api_key(&upstream) {
+            req = req.bearer_auth(k);
+        }
+        return match req.send().await {
+            Ok(r) => {
+                let status = r.status();
+                let ct = r.headers().get(header::CONTENT_TYPE).cloned();
+                let bytes = read_limited(r, 1024 * 1024).await.unwrap_or_default();
+                let mut resp = (status, bytes).into_response();
+                if let Some(ct) = ct {
+                    resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+                }
+                resp
+            }
+            Err(e) => oai_error(StatusCode::BAD_GATEWAY, "upstream_error", &e.to_string()),
+        };
+    }
+
+    let est_prompt = estimate_tokens(body.len());
+    let reservation = match st
+        .ledger
+        .admit(&st.pool, &key, est_prompt, crate::now_ms())
+        .await
+    {
+        Ok(r) => r,
+        Err(Refused::Limit {
+            limit,
+            kind,
+            window,
+        }) => {
+            return oai_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                &format!("usage limit reached for this key: {limit} {kind} per {window}"),
+            );
+        }
+        Err(Refused::Database(e)) => {
+            warn!("could not read the key's usage: {e}");
+            return oai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "database error",
+            );
+        }
+    };
+
+    // Unique per-request session when X-Session-Id is absent so each concurrent crawl/sandbox
+    // job occupies its own slot in the dashboard and enforces max_sessions strictly.
+    let session_label = headers
+        .get("x-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_graphic())
+                .take(128)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let seq = TOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("{cap}-{seq}")
+        });
+    let session = format!("{}:{session_label}", key.name);
+
+    let mut ctx = Ctx {
+        st: st.clone(),
+        log: NewLog {
+            key_id: Some(key.id),
+            upstream: upstream.name.clone(),
+            model: cap.to_string(),
+            endpoint: format!("{}/{clean_path}", upstream.name),
+            stream: false,
+            session: Some(session.clone()),
+            started_at: crate::now_ms(),
+            ..Default::default()
+        },
+        started,
+        body: None,
+        reservation: Some(reservation),
+        est_prompt,
+        forwarded: false,
+        done: false,
+    };
+
+    let entry = match entry_up.slots.enter(&session, Some(key.id)) {
+        Ok(e) => e,
+        Err(_) => {
+            ctx.finish(Outcome::failed(429, "queue full"));
+            return oai_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "tool upstream is busy and the queue is full; try again later",
+            );
+        }
+    };
+    let queue_timeout = Duration::from_secs(upstream.queue_timeout_secs);
+    let lease = match entry {
+        Entry::Ready(l) => l,
+        Entry::Queued(ticket) => match ticket.wait(queue_timeout).await {
+            Ok(l) => l,
+            Err(_) => {
+                ctx.finish(Outcome::failed(429, "queue timeout"));
+                return oai_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "timed out waiting for a free tool slot",
+                );
+            }
+        },
+    };
+    ctx.log.queued_ms = started.elapsed().as_millis() as i64;
+
+    let mut req = st
+        .http
+        .request(method, &url)
+        .timeout(Duration::from_secs(upstream.read_timeout_secs));
+    if let Some(ct) = headers.get(header::CONTENT_TYPE) {
+        req = req.header(header::CONTENT_TYPE, ct);
+    }
+    if let Some(k) = crate::models::api_key(&upstream) {
+        req = req.bearer_auth(k);
+    }
+    if !body.is_empty() {
+        req = req.body(body);
+    }
+    ctx.forwarded = true;
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            drop(lease);
+            let msg = if e.is_timeout() {
+                "upstream timed out".to_string()
+            } else {
+                e.to_string()
+            };
+            ctx.finish(Outcome::failed(502, &msg));
+            return oai_error(StatusCode::BAD_GATEWAY, "upstream_error", &msg);
+        }
+    };
+    let status = resp.status();
+    let resp_ct = resp.headers().get(header::CONTENT_TYPE).cloned();
+    let bytes = match read_limited(resp, st.cfg.response_max_bytes).await {
+        Ok(b) => b,
+        Err(_) => {
+            drop(lease);
+            ctx.finish(Outcome::failed(502, "upstream response error"));
+            return oai_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "upstream response error",
+            );
+        }
+    };
+    drop(lease);
+
+    let err_msg = if status.is_success() {
+        None
+    } else {
+        Some(
+            String::from_utf8_lossy(&bytes[..bytes.len().min(512)])
+                .trim()
+                .to_string(),
+        )
+        .filter(|s| !s.is_empty())
+    };
+    ctx.finish(Outcome {
+        status: status.as_u16(),
+        error: err_msg,
+        usage: (None, None),
+        out_bytes: bytes.len(),
+    });
+
+    let mut out = (status, bytes).into_response();
+    if let Some(ct) = resp_ct {
+        out.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1699,5 +2036,49 @@ mod tests {
         let mut r = json!({"model": "Qwen4-35B-A3B", "reasoning_effort": "high"});
         normalize_reasoning(&mut r, up, "Qwen4-35B-A3B");
         assert_eq!(r["chat_template_kwargs"]["enable_thinking"], true);
+    }
+
+    #[test]
+    fn tool_capability_mapping_and_default_deny() {
+        assert_eq!(crawl_capability(&Method::POST, "v2/scrape"), Some(("scrape", false)));
+        assert_eq!(crawl_capability(&Method::POST, "v2/search"), Some(("search", false)));
+        assert_eq!(crawl_capability(&Method::GET, "v2/crawl/abc-123"), Some(("crawl", false)));
+        assert_eq!(crawl_capability(&Method::DELETE, "v2/crawl/abc-123"), Some(("crawl", false)));
+        assert_eq!(crawl_capability(&Method::POST, "v2/pdf/pages"), Some(("pdf", false)));
+        assert_eq!(crawl_capability(&Method::GET, "health"), Some(("health", true)));
+        assert_eq!(crawl_capability(&Method::GET, "v2/unknown"), None);
+
+        assert_eq!(sandbox_capability(&Method::POST, "run"), Some(("run", false)));
+        assert_eq!(sandbox_capability(&Method::POST, "convert"), Some(("convert", false)));
+        assert_eq!(sandbox_capability(&Method::GET, "healthz"), Some(("health", true)));
+        assert_eq!(sandbox_capability(&Method::GET, "run"), None);
+
+        // Default-deny for keys with allowed_models = None
+        let mut k = VirtualKey {
+            id: 1,
+            name: "test".into(),
+            key_prefix: "kag-12345678".into(),
+            enabled: true,
+            allowed_models: None,
+            limits: Default::default(),
+            note: None,
+            created_at: 0,
+            last_used_at: None,
+            log_bodies: false,
+            expires_at: None,
+        };
+        assert!(k.allows("radiance/Muse-Glimmer-1.5-30B"));
+        assert!(!k.allows_tool("crawl/scrape"));
+        assert!(!k.allows_tool("sandbox/run"));
+        assert!(!k.allows_any_tool("crawl"));
+
+        // Explicit grant works
+        k.allowed_models = Some(r#"["radiance/*", "crawl/*", "sandbox/run"]"#.into());
+        assert!(k.allows_tool("crawl/scrape"));
+        assert!(k.allows_tool("crawl/pdf"));
+        assert!(k.allows_any_tool("crawl"));
+        assert!(k.allows_tool("sandbox/run"));
+        assert!(!k.allows_tool("sandbox/convert"));
+        assert!(k.allows_any_tool("sandbox"));
     }
 }

@@ -153,8 +153,11 @@ export interface QueuedRequest {
   waited_secs: number
 }
 
+export type UpstreamKind = 'openai' | 'crawl' | 'sandbox'
+
 export interface SlotStatus {
   upstream: string
+  kind?: UpstreamKind
   max_sessions: number
   idle_secs: number
   sleeping?: boolean
@@ -188,6 +191,7 @@ export interface UpstreamInfo {
   id: number | null
   source: 'ui' | 'config'
   name: string
+  kind?: UpstreamKind
   base_url: string
   api_key_set: boolean
   api_key_hint: string | null

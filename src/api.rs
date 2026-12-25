@@ -4,7 +4,7 @@ use std::time::Duration;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use kutup_home_oidc_client::{self as oidc_client, Link, LinkRefusal, Oidc};
 use serde::Deserialize;
@@ -16,7 +16,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::auth::{self, AdminUser, CurrentUser, LoginLimiter};
 use crate::client_ip::ClientIp;
-use crate::config::{Config, Upstream, UpstreamInvalid};
+use crate::config::{Config, Upstream, UpstreamInvalid, UpstreamKind};
 use crate::crypto::Secret;
 use crate::db::{self, KeyLimits, KeyUpdate};
 use crate::error::{ApiError, ApiResult};
@@ -108,8 +108,18 @@ pub fn router(st: AppState) -> Router {
         ))
         .layer(DefaultBodyLimit::max(1024 * 1024));
 
+    // Tool upstreams (crawl + sandbox), authenticated with virtual keys (explicit opt-in)
+    let crawl = Router::new()
+        .route("/{*path}", any(proxy::crawl_proxy))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
+    let sandbox = Router::new()
+        .route("/{*path}", any(proxy::sandbox_proxy))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
+
     let mut app = Router::new()
         .nest("/v1", v1)
+        .nest("/crawl", crawl)
+        .nest("/sandbox", sandbox)
         .nest("/api", api)
         .route("/auth/kutup/login", get(kutup_login))
         .route("/auth/kutup/callback", get(kutup_callback))
@@ -790,6 +800,7 @@ async fn dashboard(_a: AdminUser, State(st): State<AppState>) -> ApiResult<Json<
         "slots": st.upstreams.list().iter().map(|e| {
             let mut s = serde_json::to_value(e.slots.status()).unwrap_or_default();
             if let Some(obj) = s.as_object_mut() {
+                obj.insert("kind".into(), json!(e.up.kind));
                 obj.insert("sleeping".into(), json!(e.sleep.is_sleeping()));
                 obj.insert("sleep_idle_secs".into(), json!(e.up.sleep_idle_secs));
             }
@@ -874,6 +885,7 @@ async fn upstreams(_a: AdminUser, State(st): State<AppState>) -> ApiResult<Json<
                 "id": u.id,
                 "source": if u.id.is_some() { "ui" } else { "config" },
                 "name": u.name,
+                "kind": u.kind,
                 "base_url": u.base_url,
                 "api_key_set": crate::models::api_key(u).is_some(),
                 "api_key_hint": u.api_key.as_deref().map(crate::crypto::hint),
@@ -909,6 +921,7 @@ pub fn upstream_from_db(row: &db::DbUpstream, secret: &Secret) -> anyhow::Result
         .transpose()?;
     Ok(Upstream {
         name: row.name.clone(),
+        kind: UpstreamKind::Openai,
         base_url: row.base_url.clone(),
         api_key_env: None,
         max_sessions: row.max_sessions.max(1) as usize,
@@ -964,6 +977,7 @@ impl UpstreamBody {
     ) -> ApiResult<Upstream> {
         let u = Upstream {
             name: name.to_string(),
+            kind: UpstreamKind::Openai,
             base_url: self.base_url.trim().trim_end_matches('/').to_string(),
             api_key_env: None,
             max_sessions: self

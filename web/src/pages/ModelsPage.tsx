@@ -78,6 +78,7 @@ export function ModelsPage() {
           <Card key={u.name} className="p-5">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="font-display text-base font-semibold">{u.name}</h2>
+              {u.kind && u.kind !== 'openai' ? <Badge variant="outline">{t('models.toolBadge')}</Badge> : null}
               {u.ok ? <Badge variant="ok">{t('models.online')}</Badge> : <Badge variant="danger">{t('models.offline')}</Badge>}
               {u.source === 'config' ? <Badge variant="outline">{t('models.fromConfig')}</Badge> : null}
               <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{u.base_url}</span>
@@ -109,15 +110,19 @@ export function ModelsPage() {
                 {u.models.map((m) => (
                   <li key={m.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2 text-sm">
                     <span className="min-w-0 flex-1 truncate font-mono">{m.id}</span>
-                    <span className="text-xs text-muted-foreground" title={t('models.speedHint')}>
-                      {t('models.speed')}: <span className="font-mono">{m.tokens_per_sec != null ? `${m.tokens_per_sec.toFixed(1)} tok/s` : '–'}</span>
-                    </span>
-                    <span className="text-xs text-muted-foreground" title={t('models.speedHint')}>
-                      {t('models.ttft')}: <span className="font-mono">{fmtMs(m.avg_ttft_ms)}</span>
-                    </span>
-                    <span className="text-xs text-muted-foreground">
-                      {t('models.context')}: <span className="font-mono">{m.context_length ? fmtCount(m.context_length) : t('models.unknown')}</span>
-                    </span>
+                    {!u.kind || u.kind === 'openai' ? (
+                      <>
+                        <span className="text-xs text-muted-foreground" title={t('models.speedHint')}>
+                          {t('models.speed')}: <span className="font-mono">{m.tokens_per_sec != null ? `${m.tokens_per_sec.toFixed(1)} tok/s` : '–'}</span>
+                        </span>
+                        <span className="text-xs text-muted-foreground" title={t('models.speedHint')}>
+                          {t('models.ttft')}: <span className="font-mono">{fmtMs(m.avg_ttft_ms)}</span>
+                        </span>
+                        <span className="text-xs text-muted-foreground">
+                          {t('models.context')}: <span className="font-mono">{m.context_length ? fmtCount(m.context_length) : t('models.unknown')}</span>
+                        </span>
+                      </>
+                    ) : null}
                   </li>
                 ))}
               </ul>

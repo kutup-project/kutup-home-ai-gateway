@@ -289,6 +289,7 @@ mod tests {
     fn test_upstream(base_url: String) -> Upstream {
         Upstream {
             name: "ocr".into(),
+            kind: crate::config::UpstreamKind::Openai,
             base_url,
             api_key_env: None,
             max_sessions: 1,

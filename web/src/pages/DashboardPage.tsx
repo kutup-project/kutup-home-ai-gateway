@@ -151,6 +151,7 @@ function CompactSlotsBar({
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="flex items-center gap-2">
           <span className="font-display text-sm font-semibold">{s.upstream}</span>
+          {s.kind && s.kind !== 'openai' ? <Badge variant="outline">{t('models.toolBadge')}</Badge> : null}
           <span className="font-mono text-xs text-muted-foreground">
             {s.held.length}/{s.max_sessions}
           </span>

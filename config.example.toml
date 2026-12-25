@@ -52,3 +52,26 @@ queue_max = 50                                   # requests waiting for a slot; 
 queue_timeout_secs = 600                         # longest wait in the queue
 read_timeout_secs = 600                          # an upstream that sends nothing for this long fails the request
 # context_lengths = { "model-a" = 262144 }       # only if the server does not report max_model_len
+
+# Optional tool upstreams (opt-in per virtual key via "crawl/*" or "sandbox/*"):
+# [[upstream]]
+# name = "crawl"
+# kind = "crawl"                                 # Firecrawl v2 proxy at /crawl/v2/*
+# base_url = "http://10.0.0.11:3002"
+# api_key_env = "CRAWL_API_KEY"
+# max_sessions = 4
+# session_idle_secs = 0
+# queue_max = 32
+# queue_timeout_secs = 60
+# read_timeout_secs = 180
+#
+# [[upstream]]
+# name = "sandbox"
+# kind = "sandbox"                               # kutup-sandbox proxy at /sandbox/*
+# base_url = "http://10.0.0.29:8099"
+# api_key_env = "SANDBOX_API_KEY"
+# max_sessions = 4
+# session_idle_secs = 0
+# queue_max = 16
+# queue_timeout_secs = 60
+# read_timeout_secs = 180

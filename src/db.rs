@@ -299,6 +299,41 @@ impl VirtualKey {
         })
     }
 
+    /// Tool upstreams (crawl, sandbox) are default-deny: even a key with `allowed_models = NULL`
+    /// ("all LLM models") must explicitly list `"crawl/*"` / `"sandbox/*"` or the specific
+    /// capability (`"crawl/scrape"`, `"sandbox/run"`, …) to access tool endpoints.
+    pub fn allows_tool(&self, capability: &str) -> bool {
+        let Some(text) = self.allowed_models.as_deref() else {
+            return false;
+        };
+        let Ok(list) = serde_json::from_str::<Vec<String>>(text) else {
+            return false;
+        };
+        list.iter().any(|m| {
+            m.eq_ignore_ascii_case(capability)
+                || m.strip_suffix("/*").is_some_and(|up| {
+                    capability
+                        .split_once('/')
+                        .is_some_and(|(u, _)| u.eq_ignore_ascii_case(up))
+                })
+        })
+    }
+
+    /// True when the key has at least one explicit permission under `upstream` (e.g. for
+    /// `/crawl/health` or `/sandbox/healthz`).
+    pub fn allows_any_tool(&self, upstream: &str) -> bool {
+        let Some(text) = self.allowed_models.as_deref() else {
+            return false;
+        };
+        let Ok(list) = serde_json::from_str::<Vec<String>>(text) else {
+            return false;
+        };
+        list.iter().any(|m| {
+            m.split_once('/')
+                .is_some_and(|(u, cap)| u.eq_ignore_ascii_case(upstream) && !cap.is_empty())
+        })
+    }
+
     pub fn expired(&self, now: i64) -> bool {
         self.expires_at.is_some_and(|t| t <= now)
     }

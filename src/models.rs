@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use crate::config::Upstream;
+use crate::config::{Upstream, UpstreamKind};
 use crate::upstreams::Registry;
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,14 +73,76 @@ pub fn parse_models(u: &Upstream, body: &Value) -> Vec<ModelInfo> {
     out
 }
 
+fn tool_capabilities(u: &Upstream) -> Vec<ModelInfo> {
+    let caps: &[&str] = match u.kind {
+        UpstreamKind::Crawl => &["scrape", "search", "map", "crawl", "pdf"],
+        UpstreamKind::Sandbox => &["run", "convert"],
+        UpstreamKind::Openai => &[],
+    };
+    caps.iter()
+        .map(|cap| ModelInfo {
+            id: format!("{}/{cap}", u.name),
+            upstream: u.name.clone(),
+            model: (*cap).to_string(),
+            context_length: None,
+        })
+        .collect()
+}
+
 async fn refresh_one(client: &reqwest::Client, u: &Upstream) -> UpstreamState {
+    let checked_at = Some(crate::now());
+    let base = u.base_url.trim_end_matches('/');
+    if u.kind.is_tool() {
+        let health_path = match u.kind {
+            UpstreamKind::Crawl => "/health",
+            UpstreamKind::Sandbox => "/healthz",
+            UpstreamKind::Openai => unreachable!(),
+        };
+        let mut req = client
+            .get(format!("{base}{health_path}"))
+            .timeout(Duration::from_secs(10));
+        if let Some(k) = api_key(u) {
+            req = req.bearer_auth(k);
+        }
+        let result = async {
+            let resp = req.send().await.map_err(|e| {
+                if e.is_timeout() {
+                    "timeout".to_string()
+                } else {
+                    "unreachable".to_string()
+                }
+            })?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status().as_u16()));
+            }
+            Ok(())
+        }
+        .await;
+        let models = tool_capabilities(u);
+        return match result {
+            Ok(()) => UpstreamState {
+                name: u.name.clone(),
+                ok: true,
+                error: None,
+                checked_at,
+                models,
+            },
+            Err(e) => UpstreamState {
+                name: u.name.clone(),
+                ok: false,
+                error: Some(e),
+                checked_at,
+                models,
+            },
+        };
+    }
+
     let mut req = client
-        .get(format!("{}/models", u.base_url.trim_end_matches('/')))
+        .get(format!("{base}/models"))
         .timeout(Duration::from_secs(10));
     if let Some(k) = api_key(u) {
         req = req.bearer_auth(k);
     }
-    let checked_at = Some(crate::now());
     let result = async {
         let resp = req.send().await.map_err(|e| {
             if e.is_timeout() {

@@ -429,6 +429,9 @@ function EditKeyDialog({ item, onClose, onSaved }: { item: KeyWithUsage | null; 
               <Checkbox id="all-models" checked={allModels} onCheckedChange={(c) => setAllModels(c === true)} />
               <Label htmlFor="all-models">{t('keys.allModels')}</Label>
             </div>
+            {allModels && upstreams.some((u) => u.kind && u.kind !== 'openai') ? (
+              <p className="pl-6 text-xs text-muted-foreground">{t('keys.toolsHint')}</p>
+            ) : null}
             {!allModels ? (
               <div className="space-y-3 pl-6">
                 {upstreams.map((u) => {
@@ -441,6 +444,7 @@ function EditKeyDialog({ item, onClose, onSaved }: { item: KeyWithUsage | null; 
                         <Label htmlFor={`m-${wild}`} className="text-sm">
                           {t('keys.allOf', { name: u.name })}
                         </Label>
+                        {u.kind && u.kind !== 'openai' ? <Badge variant="outline">{t('models.toolBadge')}</Badge> : null}
                       </div>
                       {!whole ? (
                         <ul className="grid gap-1.5 pl-6 sm:grid-cols-2">
